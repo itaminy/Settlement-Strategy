@@ -1,0 +1,28 @@
+.cpcache/
+.settlement/
+
+# Temporary development artifacts
+.natural-canyon-frames/
+.natural-mountain-frames/
+.v642-*
+.relief-v642-world.csv
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+*.log
+*.tmp
+*.blend1
+.env
+.env.*
+
+# Local editor and build output
+.vscode/
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
+target/
+dist/
+*.bak
+*.swp
