@@ -1,5 +1,6 @@
 (ns settlement.transport-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is use-fixtures]]
+            [settlement.auth :as auth]
             [settlement.framing :as framing]
             [settlement.protocol :as protocol]
             [settlement.server :as server]
@@ -8,6 +9,11 @@
            [java.net InetAddress ServerSocket Socket]
            [java.nio.charset StandardCharsets]
            [java.util.concurrent CyclicBarrier TimeUnit]))
+
+(use-fixtures :each
+  (fn [test]
+    (with-redefs [auth/state (ref (auth/new-state))]
+      (test))))
 
 (defn- local-client [port]
   (doto (Socket. (InetAddress/getLoopbackAddress) (int port))
@@ -46,9 +52,9 @@
             (is (= :not-authenticated (:code (request a in-a {:type :move :player-id 1 :direction :right}))))
             (send! a "{:type :register ")
             (send! a ":player-id 1 :name \"Анна\"}\r\n")
-            (is (= {:status :ok} (reply in-a)))
+            (is (= :ok (:status (reply in-a))))
             (is (= :player-exists (:code (request b in-b {:type :register :player-id 1 :name "Bob"}))))
-            (is (= {:status :ok} (request b in-b {:type :register :player-id 2 :name "Bob"})))
+            (is (= :ok (:status (request b in-b {:type :register :player-id 2 :name "Bob"}))))
             (is (= :wrong-player (:code (request b in-b {:type :move :player-id 1 :direction :right}))))
             (is (= {:status :ok} (request a in-a {:type :move :player-id 1 :direction :right})))
             (let [state (:world (request b in-b {:type :state}))]
@@ -103,3 +109,38 @@
               (is (= [:player-blocked] (keep :code results)))
               (is (= 1 (count (filter #(= [1 0] ((juxt :x :y) %))
                                        (vals (:players (world/get-world))))))))))))))
+
+(deftest tcp-login-preserves-position-and-rejects-impersonation
+  (with-redefs [world/world (ref {:players {} :objects world/initial-objects})]
+    (with-server
+      (fn [port]
+        (with-open [other (local-client port)]
+          (let [in-other (reader other)
+                bot (request other in-other {:type :register :player-id 2 :name "Bot" :client-kind :prolog})
+                login (with-open [first-client (local-client port)]
+                        (let [input (reader first-client)
+                              hello (request first-client input {:type :hello})
+                              registered (request first-client input {:type :register :player-id 1 :name "Human"})
+                              login (assoc (select-keys registered [:token :server-instance])
+                                           :type :login :player-id 1)]
+                          (is (= :ok (:status registered)))
+                          (is (= (:server-instance hello) (:server-instance registered)))
+                          (is (= :ok (:status (request first-client input {:type :move :direction :right}))))
+                          (with-open [impostor (local-client port)]
+                            (is (= :already-connected (:code (request impostor (reader impostor) login)))))
+                          (.shutdownOutput first-client)
+                          (is (nil? (.readLine input)))
+                          login))]
+            (is (= :ok (:status bot)))
+            (with-open [reconnected (local-client port)]
+              (let [input (reader reconnected)]
+                (is (= :not-authenticated (:code (request reconnected input {:type :move :player-id 1 :direction :right}))))
+                (is (= :invalid-credentials
+                       (:code (request reconnected input (assoc login :token "wrong-token")))))
+                (is (= {:status :ok} (request reconnected input login)))
+                (let [players (get-in (request reconnected input {:type :state}) [:world :players])]
+                  (is (= [:blue :red] (mapv #(get-in players [% :team]) [1 2])))
+                  (is (= [24 25] ((juxt :x :y) (players 1)))))
+                (is (= :wrong-player (:code (request reconnected input {:type :move :player-id 2 :direction :right}))))
+                (is (= :ok (:status (request reconnected input {:type :move :direction :right}))))
+                (is (= 25 (get-in (request other in-other {:type :state}) [:world :players 1 :x])))))))))))

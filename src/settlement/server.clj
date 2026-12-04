@@ -1,34 +1,26 @@
 (ns settlement.server
-  (:require [settlement.framing :as framing]
+  (:require [settlement.auth :as auth]
+            [settlement.framing :as framing]
             [settlement.protocol :as protocol]
             [settlement.world :as world])
   (:import [java.io BufferedInputStream BufferedWriter IOException OutputStreamWriter]
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
-(defn- failure [code]
-  {:status :error :code code})
-
-(defn- register! [player-id name]
-  (if-not (and (integer? player-id) (pos? player-id)
-               (string? name) (not (empty? name)))
-    (failure :invalid-registration)
-    (dosync
-      (cond
-        (contains? (:players (world/get-world)) player-id) (failure :player-exists)
-        (world/add-player player-id name) {:status :ok}
-        :else (failure :map-full)))))
-
-(defn- process-message [owner {:keys [type player-id name direction]}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind]}]
   (case type
+    :hello {:status :ok :server-instance (:instance @auth/state)}
     :state {:status :ok :world (world/get-world)}
-    :register (if owner (failure :already-authenticated) (register! player-id name))
-    :move (cond
-            (nil? owner) (failure :not-authenticated)
-            (and (some? player-id) (not= owner player-id)) (failure :wrong-player)
-            :else (world/move-player-result owner direction))
-    (failure :unknown-command)))
-
+    :register (auth/register! connection player-id name client-kind)
+    :login (auth/login! connection player-id token server-instance)
+    :move (dosync
+            (ensure auth/state)
+            (if-let [owner (auth/owner connection)]
+              (if (or (nil? player-id) (= owner player-id))
+                (world/move-player-result owner direction)
+                (auth/failure :wrong-player))
+              (auth/failure :not-authenticated)))
+    (auth/failure :unknown-command)))
 (defn- read-request [line]
   (try
     (protocol/read-message line)
@@ -44,15 +36,18 @@
                 reader (BufferedInputStream. (.getInputStream socket))
                 writer (BufferedWriter. (OutputStreamWriter. (.getOutputStream socket)
                                                                StandardCharsets/UTF_8))]
-      (loop [owner nil]
-        (when-let [line (framing/read-line! reader)]
-          (let [request (read-request line)
-                reply (if request (process-message owner request) (failure :invalid-message))
-                registered? (and (= :register (:type request)) (= :ok (:status reply)))]
-            (write-line! writer (protocol/write-message reply))
-            (recur (if registered? (:player-id request) owner))))))
+      (try
+        (loop []
+          (when-let [line (framing/read-line! reader)]
+            (let [request (read-request line)
+                  reply (if request
+                          (process-message socket request)
+                          (auth/failure :invalid-message))]
+              (write-line! writer (protocol/write-message reply))
+              (recur))))
+        (finally
+          (auth/disconnect! socket))))
     (catch IOException _ nil)))
-
 (defn serve! [^ServerSocket listener]
   (try
     (while (not (.isClosed listener))
