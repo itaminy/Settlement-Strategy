@@ -144,3 +144,29 @@
                 (is (= :wrong-player (:code (request reconnected input {:type :move :player-id 2 :direction :right}))))
                 (is (= :ok (:status (request reconnected input {:type :move :direction :right}))))
                 (is (= 25 (get-in (request other in-other {:type :state}) [:world :players 1 :x])))))))))))
+
+
+(deftest tcp-crafting-is-restricted-to-the-session-owner
+  (with-redefs [world/world (ref {:players {} :objects world/initial-objects})]
+    (with-server
+      (fn [port]
+        (with-open [a (local-client port) b (local-client port)]
+          (let [in-a (reader a) in-b (reader b)]
+            (is (= :not-authenticated (:code (request a in-a {:type :inventory}))))
+            (is (= :not-authenticated (:code (request a in-a {:type :craft :player-id 1 :tool :axe}))))
+            (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "A"}))))
+            (is (= :ok (:status (request b in-b {:type :register :player-id 2 :name "B"}))))
+            (is (world/collect-resource 1 :wood 3))
+            (is (world/collect-resource 1 :stone 2))
+            (is (= :wrong-player (:code (request b in-b {:type :inventory :player-id 1}))))
+            (is (= :wrong-player (:code (request b in-b {:type :craft :player-id 1 :tool :axe}))))
+            (is (= :collect-disabled (:code (request b in-b {:type :collect :player-id 2 :resource :wood :amount 100}))))
+            (is (= :insufficient-items (:code (request b in-b {:type :craft :tool :axe}))))
+            (is (= {:wood 3 :stone 2 :axe 0 :pickaxe 0}
+                   (get-in (request a in-a {:type :inventory :player-id 1}) [:inventory :items])))
+            (let [crafted (request a in-a {:type :craft :player-id 1 :tool :axe})]
+              (is (= :ok (:status crafted)))
+              (is (= {:wood 0 :stone 0 :axe 1 :pickaxe 0}
+                     (get-in crafted [:world :players 1 :inventory :items]))))
+            (is (= {:wood 0 :stone 0 :axe 0 :pickaxe 0}
+                   (get-in (request b in-b {:type :inventory}) [:inventory :items])))))))))

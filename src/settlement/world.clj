@@ -2,7 +2,9 @@
   (:require [settlement.config :as config]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]
-            [settlement.players :as players]))
+            [settlement.players :as players]
+            [settlement.inventory :as inventory]
+            [settlement.resources :as resources]))
 
 (def initial-objects layout/initial-objects)
 
@@ -34,7 +36,7 @@
          (let [origin (if (= team :red) landscape/red-spawn layout/spawn-position)]
            (when-let [[x y] (spawn-cell state origin)]
              (alter world assoc-in [:players player-id]
-                    (cond-> {:name name :x x :y y}
+                    (cond-> {:name name :x x :y y :inventory inventory/empty-inventory}
                       team (assoc :team team)))
              true)))))))
 
@@ -67,3 +69,30 @@
 
 (defn move-player [player-id direction]
   (when (= :ok (:status (move-player-result player-id direction))) true))
+
+(defn player-inventory [player-id]
+  (when-let [player (get-in @world [:players player-id])]
+    (inventory/player-inventory player)))
+
+(defn change-player-items! [player-id changes]
+  (dosync
+    (if-let [player (get-in @world [:players player-id])]
+      (try
+        (let [normalized (inventory/normalize-player player)
+              updated (inventory/change-items (:inventory normalized) changes)]
+          (alter world assoc-in [:players player-id] (assoc normalized :inventory updated))
+          {:status :ok})
+        (catch clojure.lang.ExceptionInfo error
+          {:status :error :code (:code (ex-data error))}))
+      {:status :error :code :player-not-found})))
+
+(defn collect-resource [player-id resource amount]
+  (when (and (resources/resource? resource) (integer? amount) (pos? amount)
+             (= :ok (:status (change-player-items! player-id {resource amount}))))
+    true))
+
+(defn craft! [player-id tool]
+  (if-let [cost (inventory/recipes tool)]
+    (change-player-items! player-id
+                          (assoc (into {} (map (fn [[item n]] [item (- n)])) cost) tool 1))
+    {:status :error :code :unknown-recipe}))

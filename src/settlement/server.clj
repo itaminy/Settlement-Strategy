@@ -7,19 +7,26 @@
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind]}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool]}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state {:status :ok :world (world/get-world)}
     :register (auth/register! connection player-id name client-kind)
     :login (auth/login! connection player-id token server-instance)
-    :move (dosync
-            (ensure auth/state)
-            (if-let [owner (auth/owner connection)]
-              (if (or (nil? player-id) (= owner player-id))
-                (world/move-player-result owner direction)
-                (auth/failure :wrong-player))
-              (auth/failure :not-authenticated)))
+    :collect (auth/failure :collect-disabled)
+    (:move :inventory :craft)
+    (dosync
+      (ensure auth/state)
+      (if-let [owner (auth/owner connection)]
+        (if (or (nil? player-id) (= owner player-id))
+          (case type
+            :move (world/move-player-result owner direction)
+            :inventory (if-let [items (world/player-inventory owner)]
+                         {:status :ok :inventory items}
+                         (auth/failure :player-not-found))
+            :craft (assoc (world/craft! owner tool) :world (world/get-world)))
+          (auth/failure :wrong-player))
+        (auth/failure :not-authenticated)))
     (auth/failure :unknown-command)))
 (defn- read-request [line]
   (try
