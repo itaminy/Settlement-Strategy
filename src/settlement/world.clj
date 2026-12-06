@@ -40,7 +40,7 @@
 (defn match-finished? [state]
   (= :finished (get-in state [:match :phase])))
 
-(defonce world (ref {:players {} :objects initial-objects
+(defonce world (ref {:players {} :objects initial-objects :resources {:wood 0 :stone 0}
                     :match initial-match :match-id 0 :match-started-at (combat-time)}))
 
 (defonce gathering (ref {}))
@@ -140,9 +140,11 @@
         {:status :error :code :player-not-found}))))
 
 (defn collect-resource [player-id resource amount]
-  (when (and (resources/resource? resource) (integer? amount) (pos? amount)
-             (= :ok (:status (change-player-items! player-id {resource amount}))))
-    true))
+  (dosync
+    (when (and (resources/resource? resource) (integer? amount) (pos? amount)
+               (= :ok (:status (change-player-items! player-id {resource amount}))))
+      (alter world update-in [:resources resource] (fnil + 0) amount)
+      true)))
 
 (defn craft! [player-id tool]
   (dosync
@@ -333,7 +335,7 @@
                                              :x x :y y :inventory inventory/empty-inventory))
                             (reduced nil))))
                       (let [now (combat-time)]
-                        (cond-> {:players {} :objects initial-objects :match initial-match :match-id (inc id)
+                        (cond-> {:players {} :objects initial-objects :resources {:wood 0 :stone 0} :match initial-match :match-id (inc id)
                                  :match-started-at now
                                  :previous-match {:id id :result (:match state) :duration-ms (duration-ms state)}}
                           (:bandits state) (assoc :bandits (bandits/new-roster now) :bandit-stats {})

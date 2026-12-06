@@ -1,5 +1,8 @@
 (ns settlement.server
   (:require [settlement.auth :as auth]
+            [settlement.config :as config]
+            [settlement.text-commands :as text-commands]
+            [settlement.text-protocol :as text-protocol]
             [settlement.framing :as framing]
             [settlement.protocol :as protocol]
             [settlement.world :as world])
@@ -66,6 +69,41 @@
     (protocol/read-message line)
     (catch RuntimeException _ nil)))
 
+(defn- process-edn-line [connection line]
+  (if-let [[_ version] (re-matches #"текст\h+(\S+)" line)]
+    (dosync
+      (cond
+        (nil? (auth/owner connection)) (auth/failure :not-authenticated)
+        (not= "1" version) (auth/failure :unsupported-version)
+        :else {:status :ok :mode :text :version 1
+               :match-id (world/match-id (ensure world/world))}))
+    (if-let [request (read-request line)]
+      (process-message connection request)
+      (auth/failure :invalid-message))))
+
+(defn- process-text-line [connection line match-id]
+  (let [parsed (text-commands/parse-command line)]
+    (dosync
+      (ensure auth/state)
+      (if-let [owner (auth/owner connection)]
+        (cond
+          (= :error (:status parsed)) [parsed parsed]
+          (or (:include-world-version parsed)
+              (#{:subscribe-events :unsubscribe-events} (:type parsed)))
+          [parsed (auth/failure :unknown-command)]
+          :else
+          (let [type (:type parsed)
+                request (cond-> (assoc parsed :player-id owner)
+                          (match-commands type) (assoc :match-id match-id)
+                          (= :state type) (assoc :include-building-sequences true))
+                reply (process-message connection request)]
+            [request (cond-> reply
+                       (and (= :ok (:status reply)) (= :move type))
+                       (assoc :world (world/get-world))
+                       (and (= :ok (:status reply)) (= :state type))
+                       (assoc-in [:world :world-seed] config/world-seed))]))
+        [parsed (auth/failure :not-authenticated)]))))
+
 (defn- write-line! [^BufferedWriter writer line]
   (.write writer (str line "\n"))
   (.flush writer))
@@ -77,17 +115,19 @@
                 writer (BufferedWriter. (OutputStreamWriter. (.getOutputStream socket)
                                                                StandardCharsets/UTF_8))]
       (try
-        (loop []
+        (loop [text-match-id nil]
           (when-let [line (framing/read-line! reader)]
-            (let [request (read-request line)
-                  reply (if request
-                          (process-message socket request)
-                          (auth/failure :invalid-message))]
+            (let [[command reply] (if (some? text-match-id)
+                                    (process-text-line socket line text-match-id)
+                                    [nil (process-edn-line socket line)])
+                  wire-reply (dissoc reply :object :match-id)]
               ;; Schedule only after the request transaction has committed.
               (when (:completed reply)
                 (world/schedule-resource-restore (:position reply) (:object reply) (:match-id reply)))
-              (write-line! writer (protocol/write-message (dissoc reply :object :match-id)))
-              (recur))))
+              (write-line! writer (if (some? text-match-id)
+                                    (text-protocol/write-reply command wire-reply)
+                                    (protocol/write-message wire-reply)))
+              (recur (if (= :text (:mode reply)) (:match-id reply) text-match-id)))))
         (finally
           (auth/disconnect! socket))))
     (catch IOException _ nil)))

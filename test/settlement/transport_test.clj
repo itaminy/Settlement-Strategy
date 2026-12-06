@@ -346,3 +346,77 @@
                 (is (= 1 (get-in (world/get-world) [:bandit-stats :bandits-killed]))))
               (dosync (alter world/world assoc :match {:phase :finished :winner :blue}))
               (is (= :match-finished (:code (request socket input (assoc attack :attack-seq 2))))))))))))
+
+
+(deftest russian-protocol-switch-is-authenticated-and-local-to-the-socket
+  (with-redefs [world/world (ref {:players {} :objects {}})]
+    (with-server
+      (fn [port]
+        (with-open [a (local-client port) b (local-client port)]
+          (let [in-a (reader a) in-b (reader b)
+                text (fn [command]
+                       (send! a (str command "\r\n"))
+                       (.readLine in-a))]
+            (send! a "текст 1\n")
+            (is (= :not-authenticated (:code (reply in-a))))
+            (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "Анна"}))))
+            (send! a "текст 2\n")
+            (is (= :unsupported-version (:code (reply in-a))))
+            (is (= {:status :ok :mode :text :version 1}
+                   (do (send! a "текст 1\n") (reply in-a))))
+            (is (= "reply v=1 ok move x=24 y=25" (text "ИДИ ВПРАВО")))
+            (is (= "reply v=1 ok inventory wood=0 stone=0 axe=0 pickaxe=0"
+                   (text "покажи инвентарь")))
+            (let [state (text "покажи мир")]
+              (is (.startsWith state "reply v=1 ok world width=100 height=100 self=1"))
+              (is (.contains state "player(1,24,25,blue,\"Анна\")"))
+              (is (.contains state "attack_seq=0 repair_seq=0")))
+            (doseq [[command code] [["покажи погоду" "unknown-command"]
+                                    ["построй дом на" "missing-argument"]
+                                    ["иди влево player-id 2" "invalid-argument"]
+                                    ["подпишись на события" "unknown-command"]
+                                    ["покажи мир с версией" "unknown-command"]]]
+              (is (= (str "reply v=1 error code=" code) (text command))))
+            (is (= :ok (:status (request b in-b {:type :state}))))
+            (dosync (alter world/world assoc :match {:phase :finished :winner :blue
+                                                      :scores {:blue 100 :red 0}}))
+            (is (.contains (text "покажи мир") "blue=100 red=0 phase=finished winner=blue"))
+            (is (= "reply v=1 error code=match-finished" (text "иди вниз")))
+            (dosync (alter world/world assoc :match world/initial-match :match-id 1))
+            (is (= "reply v=1 error code=stale-match" (text "иди вниз")))
+            (is (= 1 (get-in (request b in-b {:type :state}) [:world :match-id])))
+            (send! a (str (apply str (repeat (inc framing/max-request-bytes) "x")) "\n"))
+            (is (nil? (.readLine in-a)))))))))
+
+
+(deftest russian-gathering-uses-the-same-transactional-world-as-edn
+  (let [clock (atom 0)
+        restores (atom [])
+        attempt "01234567-89ab-cdef-0123-456789abcdef"]
+    (with-redefs [world/world (ref {:players {} :objects {[24 25] :tree}})
+                  world/now-ns #(deref clock)
+                  world/schedule-resource-restore (fn [& args] (swap! restores conj args))]
+      (with-server
+        (fn [port]
+          (with-open [a (local-client port) b (local-client port)]
+            (let [in-a (reader a) in-b (reader b)
+                  text (fn [command] (send! a (str command "\n")) (.readLine in-a))]
+              (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "Blue"}))))
+              (send! a "текст 1\n")
+              (is (= :text (:mode (reply in-a))))
+              (let [started (text (str "собери дерево на 24 25 попытка " attempt))
+                    [_ operation] (re-find #"operation_id=([0-9a-f-]+)" started)
+                    finish (str "заверши добычу " operation)]
+                (is (.startsWith started "reply v=1 ok gather-start"))
+                (is (.contains started "duration_ms=3000 elapsed_ms=0"))
+                (is (.startsWith (text finish) "reply v=1 error code=too-early"))
+                (doseq [ms [1000 2000]]
+                  (reset! clock (* ms 1000000))
+                  (is (.startsWith (text (str "продолжай добычу " operation))
+                                   "reply v=1 ok gather-heartbeat")))
+                (reset! clock 3000000000)
+                (is (= (str "reply v=1 ok gather-finish operation_id=" operation " resource=wood amount=1 x=24 y=25")
+                       (text finish)))
+                (is (= "reply v=1 error code=no-active-gather" (text finish)))
+                (is (= 1 (get-in (request b in-b {:type :state}) [:world :resources :wood])))
+                (is (= [[[24 25] :tree 0]] @restores))))))))))
