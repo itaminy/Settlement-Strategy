@@ -60,7 +60,7 @@
   (let [blocked (occupied-cells objects)
         visited (layout/reachable-cells blocked layout/spawn-position)]
     (and (every? visited (remove (occupied-cells (:objects state)) protected-cells))
-         (every? #(visited [(:x %) (:y %)]) (vals (:players state)))
+         (every? #(visited [(:x %) (:y %)]) (remove :respawn-at (vals (:players state))))
          (every? (fn [[position object]]
                    (or (not (#{:tree :stone} object))
                        (some visited (layout/neighbors position)))) objects))))
@@ -71,18 +71,21 @@
         fail (fn [code] {:status :error :code code})]
     (cond
       (nil? player) (fail :player-not-found)
+      (:respawn-at player) (fail :player-downed)
       (nil? spec) (fail :unknown-building)
       (not (cell-coordinate? position)) (fail :invalid-position)
       (not (config/in-bounds? position)) (fail :out-of-bounds)
       :else
       (let [entry {:type :building :kind kind :owner-id player-id :team (:team player)}
             footprint (vec (cells position entry))
-            player-positions (into #{} (map (juxt :x :y)) (vals (:players state)))
+            player-positions (into #{} (map (juxt :x :y)) (remove :respawn-at (vals (:players state))))
+            bandit-positions (into #{} (map (juxt :x :y)) (filter #(pos? (:hp % 0)) (vals (:bandits state))))
             items (:items (inventory/player-inventory player))]
         (cond
           (not-every? config/in-bounds? footprint) (fail :out-of-bounds)
           (some #(occupied? (:objects state) %) footprint) (fail :object-blocked)
           (some player-positions footprint) (fail :player-blocked)
+          (some bandit-positions footprint) (fail :object-blocked)
           (some protected-cells footprint) (fail :protected-area)
           (> (distance-to-cells player footprint) 2)
           (fail :too-far)

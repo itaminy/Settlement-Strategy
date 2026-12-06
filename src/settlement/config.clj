@@ -12,3 +12,9 @@
 
 (defn in-bounds? [[x y]]
   (and (<= 0 x) (< x world-width) (<= 0 y) (< y world-height)))
+
+(def bandits {:count 4 :hp 100 :damage 10 :attack-ms 2000 :move-ms 450
+              :detect-radius 12 :spawn-delay-ms 60000 :respawn-ms 60000
+              :safe-distance 5 :reward {:wood 5 :stone 3}})
+
+(def player-combat {:hp 100 :respawn-ms 15000})

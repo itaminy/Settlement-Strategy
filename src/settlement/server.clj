@@ -3,14 +3,15 @@
             [settlement.framing :as framing]
             [settlement.protocol :as protocol]
             [settlement.world :as world])
-  (:import [java.io BufferedInputStream BufferedWriter IOException OutputStreamWriter]
+  (:import [java.io BufferedInputStream BufferedWriter Closeable IOException OutputStreamWriter]
+           [java.util.concurrent Executors ThreadFactory TimeUnit]
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
 (def ^:private match-commands
-  #{:move :craft :build :build-check :attack-building :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel})
+  #{:move :craft :build :build-check :attack-building :attack-bandit :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel})
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id attack-seq repair-seq include-building-sequences] :as message}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id bandit-id attack-seq repair-seq include-building-sequences] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state (dosync
@@ -22,7 +23,7 @@
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
     :gather (auth/failure :gather-disabled)
-    (:move :inventory :craft :restart-match :build :build-check :attack-building :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel)
+    (:move :inventory :craft :restart-match :build :build-check :attack-building :attack-bandit :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel)
     (dosync
       (ensure auth/state)
       (if-let [owner (auth/owner connection)]
@@ -44,6 +45,8 @@
                 :build (assoc (world/build! owner building-type position) :world (world/get-world))
                 :attack-building (assoc (world/attack-building! owner position building-id attack-seq)
                                         :world (world/get-world))
+                :attack-bandit (assoc (world/attack-bandit! owner position bandit-id attack-seq)
+                                      :world (world/get-world))
                 :repair-building (assoc (world/repair-building! owner position building-id repair-seq)
                                         :world (world/get-world))
                 :gather-start (world/start-gather! owner connection attempt-id
@@ -96,7 +99,27 @@
     (catch SocketException error
       (when-not (.isClosed listener) (throw error)))))
 
+(defn start-bandits! []
+  (world/initialize-bandits!)
+  (let [executor (Executors/newSingleThreadScheduledExecutor
+                  (reify ThreadFactory
+                    (newThread [_ task]
+                      (doto (Thread. task "settlement-bandits") (.setDaemon true)))))]
+    (.scheduleWithFixedDelay executor
+      ^Runnable (bound-fn []
+                   (try (let [id (world/match-id @world/world)]
+                          (world/tick-bandits! (quot (world/now-ns) 1000000) id))
+                        (catch Exception failure
+                          (binding [*out* *err*]
+                            (println "Bandit tick failed:" (.getMessage failure))))))
+      0 50 TimeUnit/MILLISECONDS)
+    (reify Closeable
+      (close [_]
+        (.shutdownNow executor)
+        (.awaitTermination executor 5 TimeUnit/SECONDS)))))
+
 (defn start-server [port]
-  (with-open [listener (ServerSocket. (int port) 50 (InetAddress/getLoopbackAddress))]
+  (with-open [listener (ServerSocket. (int port) 50 (InetAddress/getLoopbackAddress))
+              scheduler (start-bandits!)]
     (println (str "Server started on port " (.getLocalPort listener)))
     (serve! listener)))

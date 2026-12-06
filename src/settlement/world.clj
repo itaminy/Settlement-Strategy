@@ -1,6 +1,7 @@
 (ns settlement.world
   (:require [settlement.config :as config]
             [settlement.buildings :as buildings]
+            [settlement.bandits :as bandits]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]
             [settlement.players :as players]
@@ -53,12 +54,18 @@
                :match-duration-ms (or (duration-ms state) 0)))))
 
 (defn player-at? [state position]
-  (boolean (some #(= position (players/position %)) (vals (:players state)))))
+  (boolean (some #(and (bandits/standing? %) (= position (players/position %)))
+                 (vals (:players state)))))
+
+(defn bandit-at? [state position]
+  (boolean (some #(and (bandits/alive? %) (= position (bandits/position %)))
+                 (vals (:bandits state)))))
 
 (defn free-cell? [state position]
   (and (config/in-bounds? position)
        (not (buildings/occupied? (:objects state) position))
-       (not (player-at? state position))))
+       (not (player-at? state position))
+       (not (bandit-at? state position))))
 
 (defn- spawn-cell [{:keys [objects] :as state} [sx sy :as origin]]
   (->> (layout/reachable-cells (buildings/occupied-cells objects) origin)
@@ -88,6 +95,7 @@
       (cond
         (match-finished? state) match-finished-result
         (nil? player) (fail :player-not-found "Player not found")
+        (not (bandits/standing? player)) (fail :player-downed "Player is downed")
         (nil? delta) (fail :invalid-direction "Unknown movement direction")
         :else
         (let [[dx dy] delta
@@ -98,6 +106,8 @@
 
             (buildings/occupied? (:objects state) position)
             (fail :object-blocked "Destination is occupied by an object")
+
+            (bandit-at? state position) (fail :object-blocked "Destination is occupied by a bandit")
 
             (player-at? state position)
             (fail :player-blocked "Destination is occupied by another player")
@@ -135,10 +145,15 @@
     true))
 
 (defn craft! [player-id tool]
-  (if-let [cost (inventory/recipes tool)]
-    (change-player-items! player-id
-                          (assoc (into {} (map (fn [[item n]] [item (- n)])) cost) tool 1))
-    {:status :error :code :unknown-recipe}))
+  (dosync
+    (let [state @world]
+      (cond
+        (match-finished? state) match-finished-result
+        (get-in state [:players player-id :respawn-at]) {:status :error :code :player-downed}
+        :else (if-let [cost (inventory/recipes tool)]
+                (change-player-items! player-id
+                                      (assoc (into {} (map (fn [[item n]] [item (- n)])) cost) tool 1))
+                {:status :error :code :unknown-recipe})))))
 
 (def heartbeat-timeout-ms 1500)
 
@@ -151,7 +166,7 @@
 
 (defn- active? [state id action now]
   (let [player (get-in state [:players id])]
-    (and player
+    (and (bandits/standing? player)
          (<= (- now (:heartbeat action)) (* heartbeat-timeout-ms 1000000))
          (= (:origin action) (players/position player))
          (adjacent? (:origin action) (:position action))
@@ -186,6 +201,7 @@
        (cond
          (match-finished? state) match-finished-result
          (nil? player) {:status :error :message "Player not found"}
+         (not (bandits/standing? player)) {:status :error :code :player-downed}
          (not (and (string? attempt-id) (<= 1 (count attempt-id) 128)))
          {:status :error :code :invalid-attempt}
          (and (contains? target :resource-type) (not (yield-by-object resource-type)))
@@ -261,7 +277,7 @@
          (not (yield-by-object object)) :invalid-resource
          (not (config/in-bounds? position)) :invalid-position
          (buildings/occupied? (:objects state) position) :exists
-         (player-at? state position) :occupied
+         (or (player-at? state position) (bandit-at? state position)) :occupied
          :else (do (alter world assoc-in [:objects position] object) :restored))))))
 
 (defn wait-for-restore [milliseconds]
@@ -313,11 +329,15 @@
                           (if-let [[x y] (spawn-cell world origin)]
                             (assoc-in world [:players pid]
                                       (assoc (select-keys player [:name :team])
+                                             :hp (:hp config/player-combat)
                                              :x x :y y :inventory inventory/empty-inventory))
                             (reduced nil))))
-                      {:players {} :objects initial-objects :match initial-match :match-id (inc id)
-                       :match-started-at (combat-time)
-                       :previous-match {:id id :result (:match state) :duration-ms (duration-ms state)}}
+                      (let [now (combat-time)]
+                        (cond-> {:players {} :objects initial-objects :match initial-match :match-id (inc id)
+                                 :match-started-at now
+                                 :previous-match {:id id :result (:match state) :duration-ms (duration-ms state)}}
+                          (:bandits state) (assoc :bandits (bandits/new-roster now) :bandit-stats {})
+                          (:bandit-stats state) (assoc-in [:previous-match :bandit-stats] (:bandit-stats state))))
                       (sort-by key (:players state)))]
           (if next-world
             (do (ref-set world next-world)
@@ -353,6 +373,7 @@
         fail (fn [code] {:status :error :code code})]
     (cond
       (nil? player) (fail :player-not-found)
+      (not (bandits/standing? player)) (fail :player-downed)
       (nil? target) (fail :building-not-found)
       (not= building-id (:building-id building)) (fail :stale-building)
       (not (and (#{:blue :red} team) (#{:blue :red} target-team) (not= team target-team)))
@@ -363,12 +384,39 @@
       :else
       (damage-building! anchor building attack-damage))))
 
-(defn attack-building! [player-id position target-id attack-seq]
+(defn- apply-bandit-attack! [state player-id position id now last-hit]
+  (let [player (get-in state [:players player-id])
+        npc (get-in state [:bandits id])
+        fail (fn [code] {:status :error :code code})]
+    (cond
+      (not (bandits/standing? player)) (fail :player-downed)
+      (not (bandits/alive? npc)) (fail :bandit-not-found)
+      (not= position (bandits/position npc)) (fail :stale-bandit)
+      (not= 1 (bandits/distance position (bandits/position player))) (fail :too-far)
+      (and last-hit (< (unchecked-subtract (long now) (long last-hit)) attack-interval-ns))
+      (fail :attack-cooldown)
+      :else
+      (let [hp (max 0 (- (:hp npc) attack-damage))
+            killed? (zero? hp)
+            now-ms (quot now 1000000)]
+        (alter world update-in [:bandits id]
+               (fn [current]
+                 (if killed?
+                   (-> current (dissoc :x :y)
+                       (assoc :hp 0 :state :waiting :target nil
+                              :respawn-at (+ now-ms (:respawn-ms config/bandits))))
+                   (assoc current :hp hp :target {:player player-id} :state :chase))))
+        (when killed?
+          (doseq [[resource amount] (:reward config/bandits)] (collect-resource player-id resource amount))
+          (alter world update-in [:bandit-stats :bandits-killed] (fnil inc 0)))
+        {:status :ok :anchor position :bandit-id id :hp hp :destroyed? killed?}))))
+
+(defn- attack! [kind player-id position target-id attack-seq]
   (dosync
     (let [state @world
           previous (get-in state [:building-attacks player-id])
           last-seq (:seq previous 0)
-          target [:building position target-id]]
+          target [kind position target-id]]
       (cond
         (match-finished? state) match-finished-result
         (not (valid-building-command? position target-id attack-seq))
@@ -382,11 +430,18 @@
         :else
         (let [now (now-ns)
               last-hit (:last-hit previous)
-              result (apply-building-attack! state player-id position target-id now last-hit)]
+              result ((if (= kind :bandit) apply-bandit-attack! apply-building-attack!)
+                      state player-id position target-id now last-hit)]
           (alter world assoc-in [:building-attacks player-id]
                  {:seq attack-seq :target target :result result
                   :last-hit (if (= :ok (:status result)) now last-hit)})
           result)))))
+
+(defn attack-building! [player-id position target-id attack-seq]
+  (attack! :building player-id position target-id attack-seq))
+
+(defn attack-bandit! [player-id position target-id attack-seq]
+  (attack! :bandit player-id position target-id attack-seq))
 
 (def ^:private repair-hp 10)
 (def ^:private repair-payment {:wood -1})
@@ -399,6 +454,7 @@
         fail (fn [code] {:status :error :code code})]
     (cond
       (nil? player) (fail :player-not-found)
+      (not (bandits/standing? player)) (fail :player-downed)
       (nil? target) (fail :building-not-found)
       (not= building-id (:building-id building)) (fail :stale-building)
       (not (and (#{:blue :red} team) (= team (:team building)))) (fail :invalid-target-team)
@@ -435,3 +491,53 @@
           (alter world assoc-in [:building-repairs player-id]
                  {:seq repair-seq :target target :result result})
           result)))))
+
+(defn initialize-bandits! []
+  (dosync
+    (when-not (:bandits @world)
+      (let [now (combat-time)]
+        (alter world assoc :bandits (bandits/new-roster now) :bandit-stats {}
+               :match-started-at now)))))
+
+(defn- resolve-bandit-hit! [target now]
+  (let [state @world
+        damage (:damage config/bandits)]
+    (if-let [anchor (:building target)]
+      (when-let [building (get-in state [:objects anchor])]
+        (let [result (damage-building! anchor building damage)]
+          (alter world update-in [:bandit-stats :building-attacks] (fnil inc 0))
+          (alter world update-in [:bandit-stats :building-attacks-by-team (:team building)] (fnil inc 0))
+          (when (:destroyed? result)
+            (alter world update-in [:bandit-stats :buildings-destroyed] (fnil inc 0)))))
+      (let [id (:player target)
+            player (get-in state [:players id])]
+        (when (bandits/standing? player)
+          (let [hp (max 0 (- (:hp player (:hp config/player-combat)) damage))]
+            (alter world assoc-in [:players id :hp] hp)
+            (alter world update-in [:bandit-stats :player-attacks] (fnil inc 0))
+            (when (zero? hp)
+              (alter world assoc-in [:players id :respawn-at] (+ now (:respawn-ms config/player-combat)))
+              (alter gathering dissoc id))))))))
+
+(defn tick-bandits!
+  ([now] (tick-bandits! now (match-id @world)))
+  ([now expected-id]
+   (dosync
+     (when (and (= expected-id (match-id @world))
+                (:bandits @world) (not (match-finished? @world)))
+       (doseq [[id player] (sort-by key (:players @world))
+               :when (and (:respawn-at player) (<= (:respawn-at player) now))]
+         (let [origin (if (= :red (:team player)) landscape/red-spawn layout/spawn-position)]
+           (when-let [[x y] (spawn-cell @world origin)]
+             (alter world update-in [:players id]
+                    #(-> % (assoc :x x :y y :hp (:hp config/player-combat)) (dissoc :respawn-at))))))
+       (when-let [due (seq (sort (for [[id npc] (:bandits @world) :when (bandits/due? npc now)] id)))]
+         ;; Recompute occupancy once per transaction, then update it after each step.
+         (let [blocked (volatile! (bandits/blocked-cells @world))]
+           (doseq [id due]
+             (let [state @world npc (get-in state [:bandits id])]
+               (when-let [{next-npc :npc attack :attack} (bandits/decide state npc @blocked now)]
+                 (when (bandits/alive? npc) (vswap! blocked disj (bandits/position npc)))
+                 (when (bandits/alive? next-npc) (vswap! blocked conj (bandits/position next-npc)))
+                 (alter world assoc-in [:bandits id] next-npc)
+                 (when attack (resolve-bandit-hit! attack now)))))))))))

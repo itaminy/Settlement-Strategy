@@ -322,3 +322,27 @@
                 (is (= [0 5] (sort (map :hp replies))))
                 (is (= 1 (count (filter :destroyed? replies))))
                 (is (empty? (:objects (world/get-world))))))))))))
+
+
+(deftest tcp-exposes-bandits-and-accepts-an-authorized-hit
+  (let [id (random-uuid)]
+    (with-redefs [world/world (ref {:players {} :objects {}})]
+      (with-server
+        (fn [port]
+          (with-open [socket (local-client port)]
+            (let [input (reader socket)
+                  attack {:type :attack-bandit :position [11 10] :bandit-id id :attack-seq 1}]
+              (is (= :not-authenticated (:code (request socket input attack))))
+              (is (= :ok (:status (request socket input {:type :register :player-id 1 :name "Blue"}))))
+              (dosync
+                (alter world/world update-in [:players 1] assoc :x 10 :y 10)
+                (alter world/world assoc :bandits {id {:id id :x 11 :y 10 :hp 10 :max-hp 100
+                                                       :watch-team :blue :state :patrol :route [[11 10]]}}))
+              (is (= 10 (get-in (request socket input {:type :state}) [:world :bandits id :hp])))
+              (is (= :wrong-player (:code (request socket input (assoc attack :player-id 2)))))
+              (let [hit (request socket input attack)]
+                (is (= [:ok true] ((juxt :status :destroyed?) hit)))
+                (is (= :waiting (get-in hit [:world :bandits id :state])))
+                (is (= 1 (get-in (world/get-world) [:bandit-stats :bandits-killed]))))
+              (dosync (alter world/world assoc :match {:phase :finished :winner :blue}))
+              (is (= :match-finished (:code (request socket input (assoc attack :attack-seq 2))))))))))))
