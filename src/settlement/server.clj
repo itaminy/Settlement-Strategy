@@ -7,7 +7,10 @@
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position] :as message}]
+(def ^:private match-commands
+  #{:move :craft :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel})
+
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state {:status :ok :world (world/get-world)}
@@ -15,24 +18,35 @@
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
     :gather (auth/failure :gather-disabled)
-    (:move :inventory :craft :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel)
+    (:move :inventory :craft :restart-match :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel)
     (dosync
       (ensure auth/state)
       (if-let [owner (auth/owner connection)]
         (if (or (nil? player-id) (= owner player-id))
-          (case type
-            :move (world/move-player-result owner direction)
-            :build-check (world/check-build owner building-type position)
-            :build (assoc (world/build! owner building-type position) :world (world/get-world))
-            :gather-start (world/start-gather! owner connection attempt-id
-                                               (select-keys message [:resource-type :position]))
-            :gather-heartbeat (world/update-gather! owner connection operation-id false)
-            :gather-finish (world/update-gather! owner connection operation-id true)
-            :gather-cancel (world/cancel-gather! owner connection operation-id attempt-id)
-            :inventory (if-let [items (world/player-inventory owner)]
-                         {:status :ok :inventory items}
-                         (auth/failure :player-not-found))
-            :craft (assoc (world/craft! owner tool) :world (world/get-world)))
+          (let [state (ensure world/world)
+                id (world/match-id state)]
+            (cond
+              (and (match-commands type)
+                   (or (contains? message :match-id) (pos? id))
+                   (not= match-id id)) (auth/failure :stale-match)
+              (and (match-commands type) (world/match-finished? state)) world/match-finished-result
+              :else
+              (case type
+                :restart-match (let [result (world/restart-match! owner match-id)]
+                                 (cond-> result
+                                   (= :ok (:status result)) (assoc :world (world/get-world))))
+                :move (world/move-player-result owner direction)
+                :build-check (world/check-build owner building-type position)
+                :build (assoc (world/build! owner building-type position) :world (world/get-world))
+                :gather-start (world/start-gather! owner connection attempt-id
+                                                   (select-keys message [:resource-type :position]))
+                :gather-heartbeat (world/update-gather! owner connection operation-id false)
+                :gather-finish (world/update-gather! owner connection operation-id true)
+                :gather-cancel (world/cancel-gather! owner connection operation-id attempt-id)
+                :inventory (if-let [items (world/player-inventory owner)]
+                             {:status :ok :inventory items}
+                             (auth/failure :player-not-found))
+                :craft (assoc (world/craft! owner tool) :world (world/get-world)))))
           (auth/failure :wrong-player))
         (auth/failure :not-authenticated)))
     (auth/failure :unknown-command)))
@@ -60,8 +74,8 @@
                           (auth/failure :invalid-message))]
               ;; Schedule only after the request transaction has committed.
               (when (:completed reply)
-                (world/schedule-resource-restore (:position reply) (:object reply)))
-              (write-line! writer (protocol/write-message (dissoc reply :object)))
+                (world/schedule-resource-restore (:position reply) (:object reply) (:match-id reply)))
+              (write-line! writer (protocol/write-message (dissoc reply :object :match-id)))
               (recur))))
         (finally
           (auth/disconnect! socket))))

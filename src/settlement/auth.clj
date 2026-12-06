@@ -29,6 +29,7 @@
       (cond
         (owner connection) (failure :already-authenticated)
         (contains? (:players @world/world) id) (failure :player-exists)
+        (world/match-finished? @world/world) (failure :match-finished)
         (not (world/add-player id name (if (= :prolog client-kind) :red :blue)))
         (failure :map-full)
         :else

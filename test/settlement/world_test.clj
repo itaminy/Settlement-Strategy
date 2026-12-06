@@ -58,3 +58,28 @@
       (is (= [:player-blocked] (keep :code results)))
       (is (= 1 (count (filter #{[1 0]} (map position [1 2])))))
       (is (not= (position 1) (position 2))))))
+
+
+(deftest red-victory-and-old-restore-cannot-change-the-new-match
+  (let [clock (atom 1000000000)
+        objects (into {} (concat (for [x [2 5 8 11]]
+                                   [[x 4] {:type :building :kind :mine :team :red}])
+                                 [[[14 4] {:type :building :kind :house :team :blue}]]))]
+    (with-redefs [world/world (ref {:players {2 {:x 10 :y 10 :team :red}} :objects objects
+                                   :match world/initial-match :match-started-at 0})
+                  world/gathering (ref {2 {:operation-id "old"}})
+                  world/now-ns #(deref clock)
+                  world/wait-for-restore (fn [_] nil)]
+      (world/change-player-items! 2 {:wood 10 :stone 20})
+      (is (= :ok (:status (world/build! 2 :mine [11 10]))))
+      (is (= {:scores {:blue 15 :red 100} :phase :finished :winner :red} (:match (world/get-world))))
+      (is (= :match-finished (world/restore-resource [0 0] :tree 0)))
+      (is (= :match-finished (:code (world/change-player-items! 2 {:wood 1}))))
+      (is (empty? @world/gathering))
+      (reset! clock 9000000000)
+      (is (= 1000 (:match-duration-ms (world/get-world))))
+      (is (= :ok (:status (world/restart-match! 2 0))))
+      (is (= :stale-match (world/restore-resource [0 0] :tree 0)))
+      (is (nil? (deref (world/schedule-resource-restore [0 0] :stone 0) 3000 ::timeout)))
+      (is (= world/initial-objects (:objects (world/get-world))))
+      (is (= :red (get-in (world/get-world) [:previous-match :result :winner]))))))

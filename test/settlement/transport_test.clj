@@ -177,8 +177,8 @@
         scheduled (atom [])]
     (with-redefs [world/world (ref {:players {} :objects {[1 0] :stone}})
                   world/now-ns #(deref clock)
-                  world/schedule-resource-restore (fn [position object]
-                                                    (swap! scheduled conj [position object]))]
+                  world/schedule-resource-restore (fn [position object match-id]
+                                                    (swap! scheduled conj [position object match-id]))]
       (with-server
         (fn [port]
           (with-open [a (local-client port) b (local-client port)]
@@ -208,7 +208,7 @@
                   (is (= {:ok 1 :error 1} (frequencies (map :status replies))))
                   (is (= [:no-active-gather] (keep :code replies)))
                   (is (= 1 (reduce + (map #(get-in (world/player-inventory %) [:items :stone]) [1 2]))))
-                  (is (= [[[1 0] :stone]] @scheduled))
+                  (is (= [[[1 0] :stone 0]] @scheduled))
                   (is (= :no-active-gather (:code (request a in-a {:type :gather-finish :operation-id op-a}))))
                   (is (nil? (get-in (world/get-world) [:objects [1 0]]))))))))))))
 
@@ -244,3 +244,49 @@
               (is (= (get-in state [:players owner :team]) (:team building)))
               (is (= 0 (get-in state [:players owner :inventory :items :wood])))
               (is (= 15 (get-in state [:players (if (= owner 1) 2 1) :inventory :items :wood]))))))))))
+
+(deftest tcp-match-restarts-with-existing-sessions-and-rejects-old-commands
+  (let [clock (atom 0)]
+    (with-redefs [world/world (ref {:players {} :objects {} :match world/initial-match
+                                   :match-id 0 :match-started-at 0})
+                  world/now-ns #(deref clock)]
+      (with-server
+        (fn [port]
+          (with-open [a (local-client port) b (local-client port)]
+            (let [in-a (reader a) in-b (reader b)
+                  restart {:type :restart-match :match-id 0}
+                  move {:type :move :direction :right}]
+              (is (= :not-authenticated (:code (request a in-a restart))))
+              (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "Blue"}))))
+              (is (= :ok (:status (request b in-b {:type :register :player-id 2 :name "Red" :client-kind :prolog}))))
+              (is (= :match-active (:code (request a in-a restart))))
+              (dosync
+                (alter world/world update-in [:players 1] assoc :x 10 :y 10)
+                (alter world/world assoc :objects
+                       (into {} (for [x [2 5 8 11]]
+                                  [[x 4] {:type :building :kind :mine :team :blue}]))))
+              (world/change-player-items! 1 {:wood 10 :stone 20})
+              (reset! clock 3500000000)
+              (is (= :ok (:status (request a in-a {:type :build :building-type :mine :position [11 10]}))))
+              (reset! clock 7000000000)
+              (let [state (:world (request b in-b {:type :state}))]
+                (is (= {:scores {:blue 100 :red 0} :phase :finished :winner :blue} (:match state)))
+                (is (= 3500 (:match-duration-ms state))))
+              (doseq [message [move {:type :craft :tool :axe}
+                               {:type :build :building-type :fence :position [11 10]}
+                               {:type :gather-start :attempt-id "late"}
+                               {:type :gather-finish :operation-id "old"}]]
+                (is (= :match-finished (:code (request a in-a message)))))
+              (let [{:keys [status world]} (request a in-a restart)]
+                (is (= :ok status))
+                (is (= 1 (:match-id world)))
+                (is (= world/initial-objects (:objects world)))
+                (is (= world/initial-match (:match world)))
+                (is (= 3500 (get-in world [:previous-match :duration-ms])))
+                (is (= [:blue :red] (mapv #(get-in world [:players % :team]) [1 2])))
+                (is (every? #(every? zero? (vals (get-in % [:inventory :items])))
+                            (vals (:players world)))))
+              (is (= :stale-match (:code (request a in-a restart))))
+              (is (= :stale-match (:code (request b in-b (assoc move :match-id 0)))))
+              (is (= :stale-match (:code (request b in-b move))))
+              (is (= :ok (:status (request b in-b (assoc move :match-id 1))))))))))))

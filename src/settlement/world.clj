@@ -9,12 +9,48 @@
 
 (def initial-objects layout/initial-objects)
 
-(defonce world (ref {:players {} :objects initial-objects}))
+(def ^:private victory-score 100)
+(def initial-match {:scores {:blue 0 :red 0} :phase :active :winner nil})
+(defn now-ns [] (System/nanoTime))
+
+(defn- combat-time [] (quot (now-ns) 1000000))
+
+(defn match-id [state] (get state :match-id 0))
+
+(def match-finished-result {:status :error :code :match-finished})
+
+(defn- duration-ms [state]
+  (when-let [start (:match-started-at state)]
+    (max 0 (- (or (:match-ended-at state) (combat-time)) start))))
+
+(defn- recalculate-match [{:keys [objects match] :as state}]
+  (let [scores (reduce (fn [scores {:keys [team kind] :as object}]
+                         (if (and (buildings/building? object) (contains? scores team))
+                           (update scores team + (get-in buildings/catalog [kind :points] 0))
+                           scores))
+                       (:scores initial-match) (vals objects))
+        leader (if (>= (:blue scores) (:red scores)) :blue :red)
+        winner (or (:winner match)
+                   (when (>= (scores leader) victory-score) leader))]
+    (cond-> (assoc state :match {:scores scores :phase (if winner :finished :active) :winner winner})
+      (and winner (:match-started-at state) (nil? (:match-ended-at state)))
+      (assoc :match-ended-at (combat-time)))))
+
+(defn match-finished? [state]
+  (= :finished (get-in state [:match :phase])))
+
+(defonce world (ref {:players {} :objects initial-objects
+                    :match initial-match :match-id 0 :match-started-at (combat-time)}))
 
 (defonce gathering (ref {}))
 
 (defn get-world []
-  @world)
+  (let [state @world]
+    (-> state
+        (dissoc :match-started-at :match-ended-at)
+        (assoc :match (:match state initial-match)
+               :match-id (match-id state)
+               :match-duration-ms (or (duration-ms state) 0)))))
 
 (defn player-at? [state position]
   (boolean (some #(= position (players/position %)) (vals (:players state)))))
@@ -35,7 +71,7 @@
   ([player-id name team]
    (dosync
      (let [state @world]
-       (when-not (contains? (:players state) player-id)
+       (when-not (or (match-finished? state) (contains? (:players state) player-id))
          (let [origin (if (= team :red) landscape/red-spawn layout/spawn-position)]
            (when-let [[x y] (spawn-cell state origin)]
              (alter world assoc-in [:players player-id]
@@ -50,6 +86,7 @@
           delta (players/direction-offsets direction)
           fail (fn [code message] {:status :error :code code :message message})]
       (cond
+        (match-finished? state) match-finished-result
         (nil? player) (fail :player-not-found "Player not found")
         (nil? delta) (fail :invalid-direction "Unknown movement direction")
         :else
@@ -80,15 +117,17 @@
 
 (defn change-player-items! [player-id changes]
   (dosync
-    (if-let [player (get-in @world [:players player-id])]
-      (try
-        (let [normalized (inventory/normalize-player player)
-              updated (inventory/change-items (:inventory normalized) changes)]
-          (alter world assoc-in [:players player-id] (assoc normalized :inventory updated))
-          {:status :ok})
-        (catch clojure.lang.ExceptionInfo error
-          {:status :error :code (:code (ex-data error))}))
-      {:status :error :code :player-not-found})))
+    (if (match-finished? @world)
+      match-finished-result
+      (if-let [player (get-in @world [:players player-id])]
+        (try
+          (let [normalized (inventory/normalize-player player)
+                updated (inventory/change-items (:inventory normalized) changes)]
+            (alter world assoc-in [:players player-id] (assoc normalized :inventory updated))
+            {:status :ok})
+          (catch clojure.lang.ExceptionInfo error
+            {:status :error :code (:code (ex-data error))}))
+        {:status :error :code :player-not-found}))))
 
 (defn collect-resource [player-id resource amount]
   (when (and (resources/resource? resource) (integer? amount) (pos? amount)
@@ -102,8 +141,6 @@
     {:status :error :code :unknown-recipe}))
 
 (def heartbeat-timeout-ms 1500)
-
-(defn now-ns [] (System/nanoTime))
 
 (defn cancel-connection-gathers! [connection]
   (dosync
@@ -147,6 +184,7 @@
            existing (get @gathering id)
            player (get-in state [:players id])]
        (cond
+         (match-finished? state) match-finished-result
          (nil? player) {:status :error :message "Player not found"}
          (not (and (string? attempt-id) (<= 1 (count attempt-id) 128)))
          {:status :error :code :invalid-attempt}
@@ -194,6 +232,7 @@
           action (get @gathering id)
           state (ensure world)]
       (cond
+        (match-finished? state) match-finished-result
         (not (and action (= connection (:connection action)) (= operation-id (:operation-id action))))
         {:status :error :code :no-active-gather}
         (not (active? state id action now))
@@ -209,40 +248,79 @@
           (alter world update :objects dissoc position)
           (alter gathering #(into {} (remove (fn [[_ a]] (= position (:position a)))) %))
           {:status :ok :completed true :resource resource :amount 1
-           :position position :object object})))))
+           :position position :object object :match-id (match-id state)})))))
 
-(defn restore-resource [position object]
-  (dosync
-    (cond
-      (not (yield-by-object object)) :invalid-resource
-      (not (config/in-bounds? position)) :invalid-position
-      (buildings/occupied? (:objects @world) position) :exists
-      (player-at? @world position) :occupied
-      :else (do (alter world assoc-in [:objects position] object) :restored))))
+(defn restore-resource
+  ([position object] (restore-resource position object (match-id @world)))
+  ([position object expected-id]
+   (dosync
+     (let [state @world]
+       (cond
+         (not= expected-id (match-id state)) :stale-match
+         (match-finished? state) :match-finished
+         (not (yield-by-object object)) :invalid-resource
+         (not (config/in-bounds? position)) :invalid-position
+         (buildings/occupied? (:objects state) position) :exists
+         (player-at? state position) :occupied
+         :else (do (alter world assoc-in [:objects position] object) :restored))))))
 
 (defn wait-for-restore [milliseconds]
   (Thread/sleep milliseconds))
 
-(defn schedule-resource-restore [position object]
-  (future
-    (wait-for-restore 30000)
-    (loop []
-      (when (= :occupied (restore-resource position object))
-        (wait-for-restore 1000)
-        (recur)))))
+(defn schedule-resource-restore
+  ([position object] (schedule-resource-restore position object (match-id @world)))
+  ([position object expected-id]
+   (future
+     (wait-for-restore 30000)
+     (loop []
+       (when (= :occupied (restore-resource position object expected-id))
+         (wait-for-restore 1000)
+         (recur))))))
 
 (defn check-build [player-id kind position]
-  (select-keys (buildings/validate @world player-id kind position) [:status :code :cells :cost]))
+  (let [state @world]
+    (select-keys (if (match-finished? state) match-finished-result
+                     (buildings/validate state player-id kind position))
+                 [:status :code :cells :cost])))
 
 (defn build! [player-id kind position]
   (dosync
-    (let [{:keys [status cost entry] :as result} (buildings/validate @world player-id kind position)]
+    (let [{:keys [status cost entry] :as result} (if (match-finished? @world) match-finished-result (buildings/validate @world player-id kind position))]
       (if (= :ok status)
         (let [payment (change-player-items! player-id (update-vals cost -))]
           (if (= :ok (:status payment))
             (let [building (buildings/initialize-durability entry)]
-              (alter world assoc-in [:objects position] building)
-              (alter gathering dissoc player-id)
+              (alter world #(recalculate-match (assoc-in % [:objects position] building)))
+              (if (match-finished? @world)
+                (ref-set gathering {})
+                (alter gathering dissoc player-id))
               {:status :ok :position position :building building})
             payment))
         (select-keys result [:status :code])))))
+
+(defn restart-match! [player-id expected-id]
+  (dosync
+    (let [state @world
+          id (match-id state)]
+      (cond
+        (not (contains? (:players state) player-id)) {:status :error :code :player-not-found}
+        (not= id expected-id) {:status :error :code :stale-match}
+        (not (match-finished? state)) {:status :error :code :match-active}
+        :else
+        (let [next-world
+              (reduce (fn [world [pid player]]
+                        (let [origin (if (= :red (:team player)) landscape/red-spawn layout/spawn-position)]
+                          (if-let [[x y] (spawn-cell world origin)]
+                            (assoc-in world [:players pid]
+                                      (assoc (select-keys player [:name :team])
+                                             :x x :y y :inventory inventory/empty-inventory))
+                            (reduced nil))))
+                      {:players {} :objects initial-objects :match initial-match :match-id (inc id)
+                       :match-started-at (combat-time)
+                       :previous-match {:id id :result (:match state) :duration-ms (duration-ms state)}}
+                      (sort-by key (:players state)))]
+          (if next-world
+            (do (ref-set world next-world)
+                (ref-set gathering {})
+                {:status :ok})
+            {:status :error :code :map-full}))))))
