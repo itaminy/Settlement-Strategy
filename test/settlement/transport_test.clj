@@ -275,6 +275,7 @@
               (doseq [message [move {:type :craft :tool :axe}
                                {:type :build :building-type :fence :position [11 10]}
                                {:type :gather-start :attempt-id "late"}
+                               {:type :attack-building} {:type :repair-building}
                                {:type :gather-finish :operation-id "old"}]]
                 (is (= :match-finished (:code (request a in-a message)))))
               (let [{:keys [status world]} (request a in-a restart)]
@@ -290,3 +291,34 @@
               (is (= :stale-match (:code (request b in-b (assoc move :match-id 0)))))
               (is (= :stale-match (:code (request b in-b move))))
               (is (= :ok (:status (request b in-b (assoc move :match-id 1))))))))))))
+
+(deftest tcp-repair-and-competing-attacks
+  (let [id (random-uuid)]
+    (with-redefs [world/world (ref {:players {} :objects {}})]
+      (with-server
+        (fn [port]
+          (with-open [a (local-client port) b (local-client port) c (local-client port)]
+            (let [in-a (reader a) in-b (reader b) in-c (reader c)
+                  repair {:type :repair-building :position [10 10] :building-id id :repair-seq 1}
+                  attack {:type :attack-building :position [10 10] :building-id id :attack-seq 1}
+                  gate (CyclicBarrier. 2)]
+              (doseq [[socket input pid kind] [[a in-a 1 :human] [b in-b 2 :prolog] [c in-c 3 :prolog]]]
+                (is (= :ok (:status (request socket input {:type :register :player-id pid :name "P" :client-kind kind})))))
+              (dosync
+                (alter world/world update-in [:players 1] assoc :x 9 :y 10)
+                (alter world/world update-in [:players 2] assoc :x 10 :y 9)
+                (alter world/world update-in [:players 3] assoc :x 11 :y 9)
+                (alter world/world assoc-in [:objects [10 10]]
+                       {:type :building :kind :house :owner-id 1 :team :blue
+                        :building-id id :hp 5 :max-hp 200}))
+              (world/change-player-items! 1 {:wood 1})
+              (is (= :wrong-player (:code (request b in-b (assoc repair :player-id 1)))))
+              (is (= [:ok 15] ((juxt :status :hp) (request a in-a repair))))
+              (is (= {:attack-seq 0 :repair-seq 1}
+                     (:building-sequences (request a in-a {:type :state :include-building-sequences true}))))
+              (let [hit (fn [socket input] (future (.await gate 3 TimeUnit/SECONDS) (request socket input attack)))
+                    left (hit b in-b) right (hit c in-c)
+                    replies [(deref left 6000 {}) (deref right 6000 {})]]
+                (is (= [0 5] (sort (map :hp replies))))
+                (is (= 1 (count (filter :destroyed? replies))))
+                (is (empty? (:objects (world/get-world))))))))))))

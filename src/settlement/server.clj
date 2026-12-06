@@ -8,17 +8,21 @@
            [java.nio.charset StandardCharsets]))
 
 (def ^:private match-commands
-  #{:move :craft :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel})
+  #{:move :craft :build :build-check :attack-building :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel})
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id] :as message}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id attack-seq repair-seq include-building-sequences] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
-    :state {:status :ok :world (world/get-world)}
+    :state (dosync
+             (let [response {:status :ok :world (world/get-world)}]
+               (if-let [owner (when (true? include-building-sequences) (auth/owner connection))]
+                 (assoc response :building-sequences (world/building-command-sequences owner))
+                 response)))
     :register (auth/register! connection player-id name client-kind)
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
     :gather (auth/failure :gather-disabled)
-    (:move :inventory :craft :restart-match :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel)
+    (:move :inventory :craft :restart-match :build :build-check :attack-building :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel)
     (dosync
       (ensure auth/state)
       (if-let [owner (auth/owner connection)]
@@ -38,6 +42,10 @@
                 :move (world/move-player-result owner direction)
                 :build-check (world/check-build owner building-type position)
                 :build (assoc (world/build! owner building-type position) :world (world/get-world))
+                :attack-building (assoc (world/attack-building! owner position building-id attack-seq)
+                                        :world (world/get-world))
+                :repair-building (assoc (world/repair-building! owner position building-id repair-seq)
+                                        :world (world/get-world))
                 :gather-start (world/start-gather! owner connection attempt-id
                                                    (select-keys message [:resource-type :position]))
                 :gather-heartbeat (world/update-gather! owner connection operation-id false)
