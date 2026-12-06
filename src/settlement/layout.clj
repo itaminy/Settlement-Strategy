@@ -4,6 +4,15 @@
 
 (def spawn-position [23 25])
 
+(defn- ellipse [[x y] [cx cy rx ry]]
+  (+ (Math/pow (/ (- x cx) (double rx)) 2) (Math/pow (/ (- y cy) (double ry)) 2)))
+(defn- organic-inside? [[x y :as p] shape]
+  (< (ellipse p shape) (+ 1.0 (* 0.13 (Math/sin (+ (* x 0.71) (* y 0.37))))
+                              (* 0.09 (Math/cos (- (* x 0.43) (* y 0.61)))))))
+(defn start-area? [p]
+  (boolean (some (fn [[x y]] (organic-inside? p [x y 3.5 2.5]))
+                 [spawn-position landscape/red-spawn])))
+
 (defn neighbors [[x y]]
   (filter config/in-bounds? [[(inc x) y] [(dec x) y] [x (inc y)] [x (dec y)]]))
 

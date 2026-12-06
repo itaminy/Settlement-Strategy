@@ -1,5 +1,6 @@
 (ns settlement.world
   (:require [settlement.config :as config]
+            [settlement.buildings :as buildings]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]
             [settlement.players :as players]
@@ -20,11 +21,11 @@
 
 (defn free-cell? [state position]
   (and (config/in-bounds? position)
-       (not (contains? (:objects state) position))
+       (not (buildings/occupied? (:objects state) position))
        (not (player-at? state position))))
 
 (defn- spawn-cell [{:keys [objects] :as state} [sx sy :as origin]]
-  (->> (layout/reachable-cells objects origin)
+  (->> (layout/reachable-cells (buildings/occupied-cells objects) origin)
        (filter #(free-cell? state %))
        (sort-by (fn [[x y]] [(+ (abs (- x sx)) (abs (- y sy))) y x]))
        first))
@@ -58,7 +59,7 @@
             (not (config/in-bounds? position))
             (fail :out-of-bounds "Destination is outside the map")
 
-            (contains? (:objects state) position)
+            (buildings/occupied? (:objects state) position)
             (fail :object-blocked "Destination is occupied by an object")
 
             (player-at? state position)
@@ -152,8 +153,7 @@
          (and (contains? target :resource-type) (not (yield-by-object resource-type)))
          {:status :error :code :invalid-resource-type}
          (and (contains? target :position)
-              (not (and (vector? position) (= 2 (count position))
-                        (every? integer? position) (config/in-bounds? position))))
+              (not (and (buildings/cell-coordinate? position) (config/in-bounds? position))))
          {:status :error :code :invalid-position}
          (and existing (active? state id existing now))
          (if (and (= connection (:connection existing)) (= attempt-id (:attempt-id existing)))
@@ -216,7 +216,7 @@
     (cond
       (not (yield-by-object object)) :invalid-resource
       (not (config/in-bounds? position)) :invalid-position
-      (contains? (:objects @world) position) :exists
+      (buildings/occupied? (:objects @world) position) :exists
       (player-at? @world position) :occupied
       :else (do (alter world assoc-in [:objects position] object) :restored))))
 
@@ -230,3 +230,19 @@
       (when (= :occupied (restore-resource position object))
         (wait-for-restore 1000)
         (recur)))))
+
+(defn check-build [player-id kind position]
+  (select-keys (buildings/validate @world player-id kind position) [:status :code :cells :cost]))
+
+(defn build! [player-id kind position]
+  (dosync
+    (let [{:keys [status cost entry] :as result} (buildings/validate @world player-id kind position)]
+      (if (= :ok status)
+        (let [payment (change-player-items! player-id (update-vals cost -))]
+          (if (= :ok (:status payment))
+            (let [building (buildings/initialize-durability entry)]
+              (alter world assoc-in [:objects position] building)
+              (alter gathering dissoc player-id)
+              {:status :ok :position position :building building})
+            payment))
+        (select-keys result [:status :code])))))

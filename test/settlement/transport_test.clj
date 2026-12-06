@@ -211,3 +211,36 @@
                   (is (= [[[1 0] :stone]] @scheduled))
                   (is (= :no-active-gather (:code (request a in-a {:type :gather-finish :operation-id op-a}))))
                   (is (nil? (get-in (world/get-world) [:objects [1 0]]))))))))))))
+
+
+(deftest concurrent-tcp-builds-charge-only-the-winner
+  (with-redefs [world/world (ref {:players {} :objects {}})]
+    (with-server
+      (fn [port]
+        (with-open [a (local-client port) b (local-client port)]
+          (let [in-a (reader a) in-b (reader b)
+                gate (CyclicBarrier. 2)
+                build {:type :build :building-type :house :position [11 11]}
+                submit (fn [socket input]
+                         (future (.await gate 3 TimeUnit/SECONDS)
+                                 (request socket input build)))]
+            (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "A"}))))
+            (is (= :ok (:status (request b in-b {:type :register :player-id 2 :name "B" :client-kind :prolog}))))
+            (dosync
+              (alter world/world update-in [:players 1] assoc :x 10 :y 11)
+              (alter world/world update-in [:players 2] assoc :x 13 :y 11))
+            (doseq [id [1 2]] (world/change-player-items! id {:wood 15 :stone 10}))
+            (is (= :wrong-player (:code (request a in-a (assoc build :player-id 2)))))
+            (is (= :ok (:status (request a in-a (assoc build :type :build-check)))))
+            (let [left (submit a in-a)
+                  right (submit b in-b)
+                  results [(deref left 6000 {}) (deref right 6000 {})]
+                  state (world/get-world)
+                  building (get-in state [:objects [11 11]])
+                  owner (:owner-id building)]
+              (is (= {:ok 1 :error 1} (frequencies (map :status results))))
+              (is (= [:object-blocked] (keep :code results)))
+              (is (= #{[11 11]} (set (keys (:objects state)))))
+              (is (= (get-in state [:players owner :team]) (:team building)))
+              (is (= 0 (get-in state [:players owner :inventory :items :wood])))
+              (is (= 15 (get-in state [:players (if (= owner 1) 2 1) :inventory :items :wood]))))))))))

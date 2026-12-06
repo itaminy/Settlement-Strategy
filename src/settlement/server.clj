@@ -7,7 +7,7 @@
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id] :as message}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state {:status :ok :world (world/get-world)}
@@ -15,13 +15,15 @@
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
     :gather (auth/failure :gather-disabled)
-    (:move :inventory :craft :gather-start :gather-heartbeat :gather-finish :gather-cancel)
+    (:move :inventory :craft :build :build-check :gather-start :gather-heartbeat :gather-finish :gather-cancel)
     (dosync
       (ensure auth/state)
       (if-let [owner (auth/owner connection)]
         (if (or (nil? player-id) (= owner player-id))
           (case type
             :move (world/move-player-result owner direction)
+            :build-check (world/check-build owner building-type position)
+            :build (assoc (world/build! owner building-type position) :world (world/get-world))
             :gather-start (world/start-gather! owner connection attempt-id
                                                (select-keys message [:resource-type :position]))
             :gather-heartbeat (world/update-gather! owner connection operation-id false)
