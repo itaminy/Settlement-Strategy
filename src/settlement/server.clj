@@ -1,5 +1,7 @@
 (ns settlement.server
   (:require [settlement.auth :as auth]
+            [settlement.event-log :as events]
+            [settlement.event-stream :as stream]
             [settlement.config :as config]
             [settlement.text-commands :as text-commands]
             [settlement.text-protocol :as text-protocol]
@@ -14,14 +16,21 @@
 (def ^:private match-commands
   #{:move :craft :build :build-check :attack-building :attack-bandit :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel})
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id bandit-id attack-seq repair-seq include-building-sequences] :as message}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id bandit-id attack-seq repair-seq include-building-sequences include-world-version] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state (dosync
-             (let [response {:status :ok :world (world/get-world)}]
-               (if-let [owner (when (true? include-building-sequences) (auth/owner connection))]
-                 (assoc response :building-sequences (world/building-command-sequences owner))
-                 response)))
+             (let [owner (auth/owner connection)
+                   versioned? (true? include-world-version)
+                   sequences? (true? include-building-sequences)]
+               (if (and versioned? (nil? owner))
+                 (auth/failure :not-authenticated)
+                 (cond-> {:status :ok :world (world/get-world)}
+                   (or versioned? sequences?) (assoc-in [:world :world-seed] config/world-seed)
+                   (and owner sequences?) (assoc :building-sequences (world/building-command-sequences owner))
+                   versioned? (assoc :world-version (:version @events/journal)
+                                     :online-players (vec (sort (keys (:sessions @auth/state))))
+                                     :gathering-players (vec (sort (keys @world/gathering))))))))
     :register (auth/register! connection player-id name client-kind)
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
@@ -69,40 +78,59 @@
     (protocol/read-message line)
     (catch RuntimeException _ nil)))
 
-(defn- process-edn-line [connection line]
+(defn- dispatch-request [connection mode {:keys [subscription snapshot]} request]
+  (case (:type request)
+    (:subscribe-events :unsubscribe-events)
+    (cond
+      (nil? (auth/owner connection)) (auth/failure :not-authenticated)
+      (= :unsubscribe-events (:type request))
+      (do (reset! subscription nil) {:status :ok})
+      @subscription (auth/failure :already-subscribed)
+      :else
+      (let [{:keys [version] :as journal} @events/journal
+            cursor (get request :since (or @snapshot version))]
+        (cond
+          (not (and (integer? cursor) (not (neg? cursor)))) (auth/failure :invalid-version)
+          (nil? (events/after journal cursor)) (auth/failure :resync-required)
+          :else (do (reset! subscription {:cursor cursor :mode mode})
+                    {:status :ok :since cursor :world-version version}))))
+    (let [response (process-message connection request)]
+      (when-let [version (:world-version response)]
+        (reset! snapshot version))
+      response)))
+
+(defn- process-edn-line [connection event-stream line]
   (if-let [[_ version] (re-matches #"текст\h+(\S+)" line)]
     (dosync
       (cond
         (nil? (auth/owner connection)) (auth/failure :not-authenticated)
+        @(:subscription event-stream) (auth/failure :already-subscribed)
         (not= "1" version) (auth/failure :unsupported-version)
         :else {:status :ok :mode :text :version 1
                :match-id (world/match-id (ensure world/world))}))
     (if-let [request (read-request line)]
-      (process-message connection request)
+      (dispatch-request connection :edn event-stream request)
       (auth/failure :invalid-message))))
 
-(defn- process-text-line [connection line match-id]
+(defn- process-text-line [connection event-stream line match-id]
   (let [parsed (text-commands/parse-command line)]
-    (dosync
-      (ensure auth/state)
-      (if-let [owner (auth/owner connection)]
-        (cond
-          (= :error (:status parsed)) [parsed parsed]
-          (or (:include-world-version parsed)
-              (#{:subscribe-events :unsubscribe-events} (:type parsed)))
-          [parsed (auth/failure :unknown-command)]
-          :else
-          (let [type (:type parsed)
-                request (cond-> (assoc parsed :player-id owner)
-                          (match-commands type) (assoc :match-id match-id)
-                          (= :state type) (assoc :include-building-sequences true))
-                reply (process-message connection request)]
-            [request (cond-> reply
-                       (and (= :ok (:status reply)) (= :move type))
-                       (assoc :world (world/get-world))
-                       (and (= :ok (:status reply)) (= :state type))
-                       (assoc-in [:world :world-seed] config/world-seed))]))
-        [parsed (auth/failure :not-authenticated)]))))
+    (if-let [owner (auth/owner connection)]
+      (if (= :error (:status parsed))
+        [parsed parsed]
+        (let [type (:type parsed)
+              request (cond-> (assoc parsed :player-id owner)
+                        (match-commands type) (assoc :match-id match-id)
+                        (= :state type) (assoc :include-building-sequences true))
+              reply (if (= :move type)
+                      (dosync
+                        (let [result (process-message connection request)]
+                          (cond-> result (= :ok (:status result)) (assoc :world (world/get-world)))))
+                      (dispatch-request connection :text event-stream request))]
+          [request reply]))
+      [parsed (auth/failure :not-authenticated)])))
+
+(defn- encode-event [mode event]
+  (if (= :text mode) (text-protocol/write-event event) (protocol/write-message event)))
 
 (defn- write-line! [^BufferedWriter writer line]
   (.write writer (str line "\n"))
@@ -114,23 +142,34 @@
                 reader (BufferedInputStream. (.getInputStream socket))
                 writer (BufferedWriter. (OutputStreamWriter. (.getOutputStream socket)
                                                                StandardCharsets/UTF_8))]
-      (try
-        (loop [text-match-id nil]
-          (when-let [line (framing/read-line! reader)]
-            (let [[command reply] (if (some? text-match-id)
-                                    (process-text-line socket line text-match-id)
-                                    [nil (process-edn-line socket line)])
-                  wire-reply (dissoc reply :object :match-id)]
-              ;; Schedule only after the request transaction has committed.
-              (when (:completed reply)
-                (world/schedule-resource-restore (:position reply) (:object reply) (:match-id reply)))
-              (write-line! writer (if (some? text-match-id)
-                                    (text-protocol/write-reply command wire-reply)
-                                    (protocol/write-message wire-reply)))
-              (recur (if (= :text (:mode reply)) (:match-id reply) text-match-id)))))
-        (finally
-          (auth/disconnect! socket))))
+      (let [event-stream (stream/open-stream socket)
+            writer-task (future (stream/write-loop! event-stream #(write-line! writer %)))
+            event-task (future (stream/pump! event-stream encode-event))]
+        (try
+          (loop [text-match-id nil]
+            (when-let [line (framing/read-line! reader)]
+              (let [written (promise)
+                    reply (locking event-stream
+                            (let [[command reply] (if (some? text-match-id)
+                                                    (process-text-line socket event-stream line text-match-id)
+                                                    [nil (process-edn-line socket event-stream line)])
+                                  wire-reply (dissoc reply :object :match-id)
+                                  encoded (if (some? text-match-id)
+                                            (text-protocol/write-reply command wire-reply)
+                                            (protocol/write-message wire-reply))]
+                              (stream/send! event-stream [encoded written])
+                              reply))]
+                (when (:completed reply)
+                  (world/schedule-resource-restore (:position reply) (:object reply) (:match-id reply)))
+                (when (stream/await-write! event-stream written)
+                  (recur (if (= :text (:mode reply)) (:match-id reply) text-match-id))))))
+          (finally
+            (auth/disconnect! socket)
+            (.close socket)
+            (future-cancel event-task)
+            (future-cancel writer-task)))))
     (catch IOException _ nil)))
+
 (defn serve! [^ServerSocket listener]
   (try
     (while (not (.isClosed listener))

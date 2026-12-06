@@ -115,3 +115,7 @@
   (if (= :ok (:status result))
     (str "reply v=1 ok " (success-fields command result))
     (str "reply v=1 error" (error-fields result))))
+
+(defn write-event [{:keys [version seq changes resync]}]
+  (str "event v=1" (fields "version" version "seq" seq
+                           "changes" (list-value (map name changes)) "resync" resync)))

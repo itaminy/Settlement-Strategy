@@ -373,9 +373,7 @@
               (is (.contains state "attack_seq=0 repair_seq=0")))
             (doseq [[command code] [["покажи погоду" "unknown-command"]
                                     ["построй дом на" "missing-argument"]
-                                    ["иди влево player-id 2" "invalid-argument"]
-                                    ["подпишись на события" "unknown-command"]
-                                    ["покажи мир с версией" "unknown-command"]]]
+                                    ["иди влево player-id 2" "invalid-argument"]]]
               (is (= (str "reply v=1 error code=" code) (text command))))
             (is (= :ok (:status (request b in-b {:type :state}))))
             (dosync (alter world/world assoc :match {:phase :finished :winner :blue

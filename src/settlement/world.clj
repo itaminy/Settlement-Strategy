@@ -1,5 +1,6 @@
 (ns settlement.world
   (:require [settlement.config :as config]
+            [settlement.event-log :as events]
             [settlement.buildings :as buildings]
             [settlement.bandits :as bandits]
             [settlement.landscape :as landscape]
@@ -39,6 +40,13 @@
 
 (defn match-finished? [state]
   (= :finished (get-in state [:match :phase])))
+
+(defn- match-changes [before after]
+  (cond-> []
+    (not= (get-in before [:match :scores]) (get-in after [:match :scores]))
+    (conj :score-changed)
+    (and (not (match-finished? before)) (match-finished? after))
+    (conj :match-finished)))
 
 (defonce world (ref {:players {} :objects initial-objects :resources {:wood 0 :stone 0}
                     :match initial-match :match-id 0 :match-started-at (combat-time)}))
@@ -115,7 +123,9 @@
             :else
             (do
               (alter world update-in [:players player-id] assoc :x x :y y)
-              (alter gathering dissoc player-id)
+              (let [gathering? (contains? @gathering player-id)]
+                (alter gathering dissoc player-id)
+                (events/append! (cond-> [:player-moved] gathering? (conj :gather-cancelled))))
               {:status :ok})))))))
 
 (defn move-player [player-id direction]
@@ -125,7 +135,7 @@
   (when-let [player (get-in @world [:players player-id])]
     (inventory/player-inventory player)))
 
-(defn change-player-items! [player-id changes]
+(defn- change-items! [player-id changes]
   (dosync
     (if (match-finished? @world)
       match-finished-result
@@ -139,11 +149,25 @@
             {:status :error :code (:code (ex-data error))}))
         {:status :error :code :player-not-found}))))
 
-(defn collect-resource [player-id resource amount]
+(defn change-player-items! [player-id changes]
+  (dosync
+    (let [before (player-inventory player-id)
+          result (change-items! player-id changes)]
+      (when (and (= :ok (:status result)) (not= before (player-inventory player-id)))
+        (events/append! [:inventory-changed]))
+      result)))
+
+(defn- award-resource! [player-id resource amount]
   (dosync
     (when (and (resources/resource? resource) (integer? amount) (pos? amount)
-               (= :ok (:status (change-player-items! player-id {resource amount}))))
+               (= :ok (:status (change-items! player-id {resource amount}))))
       (alter world update-in [:resources resource] (fnil + 0) amount)
+      true)))
+
+(defn collect-resource [player-id resource amount]
+  (dosync
+    (when (award-resource! player-id resource amount)
+      (events/append! [:inventory-changed])
       true)))
 
 (defn craft! [player-id tool]
@@ -161,7 +185,10 @@
 
 (defn cancel-connection-gathers! [connection]
   (dosync
-    (alter gathering #(into {} (remove (fn [[_ action]] (= connection (:connection action)))) %))))
+    (let [before @gathering]
+      (alter gathering #(into {} (remove (fn [[_ action]] (= connection (:connection action)))) %))
+      (when (not= before @gathering)
+        (events/append! [:gather-cancelled])))))
 
 (defn- adjacent? [[x y] [tx ty]]
   (= 1 (+ (abs (- x tx)) (abs (- y ty)))))
@@ -228,9 +255,11 @@
                            :connection connection :position cell :object object :origin origin :target target
                            :started now :heartbeat now :duration-ms duration}]
                (alter gathering assoc id action)
+               (events/append! (cond-> [:gather-started] existing (conj :gather-cancelled)))
                (progress action now))
              (do
                (alter gathering dissoc id)
+               (when existing (events/append! [:gather-cancelled]))
                (if (seq target)
                  {:status :error :code :no-matching-resource}
                  {:status :error :message "No resource nearby"})))))))))
@@ -241,7 +270,8 @@
       (when (and action (= connection (:connection action))
                  (or (and operation-id (= operation-id (:operation-id action)))
                      (and attempt-id (= attempt-id (:attempt-id action)))))
-        (alter gathering dissoc id))
+        (alter gathering dissoc id)
+        (events/append! [:gather-cancelled]))
       {:status :ok :cancelled true})))
 
 (defn update-gather! [id connection operation-id finish?]
@@ -254,7 +284,9 @@
         (not (and action (= connection (:connection action)) (= operation-id (:operation-id action))))
         {:status :error :code :no-active-gather}
         (not (active? state id action now))
-        (do (alter gathering dissoc id) {:status :error :code :gather-cancelled})
+        (do (alter gathering dissoc id)
+            (events/append! [:gather-cancelled])
+            {:status :error :code :gather-cancelled})
         (not finish?)
         (do (alter gathering assoc-in [id :heartbeat] now) (progress action now))
         (< (- now (:started action)) (* (:duration-ms action) 1000000))
@@ -262,9 +294,10 @@
         :else
         (let [{:keys [position object]} action
               resource (yield-by-object object)]
-          (collect-resource id resource 1)
+          (award-resource! id resource 1)
           (alter world update :objects dissoc position)
           (alter gathering #(into {} (remove (fn [[_ a]] (= position (:position a)))) %))
+          (events/append! [:gather-finished :resource-removed])
           {:status :ok :completed true :resource resource :amount 1
            :position position :object object :match-id (match-id state)})))))
 
@@ -280,7 +313,9 @@
          (not (config/in-bounds? position)) :invalid-position
          (buildings/occupied? (:objects state) position) :exists
          (or (player-at? state position) (bandit-at? state position)) :occupied
-         :else (do (alter world assoc-in [:objects position] object) :restored))))))
+         :else (do (alter world assoc-in [:objects position] object)
+                   (events/append! [:resource-restored])
+                   :restored))))))
 
 (defn wait-for-restore [milliseconds]
   (Thread/sleep milliseconds))
@@ -305,13 +340,17 @@
   (dosync
     (let [{:keys [status cost entry] :as result} (if (match-finished? @world) match-finished-result (buildings/validate @world player-id kind position))]
       (if (= :ok status)
-        (let [payment (change-player-items! player-id (update-vals cost -))]
+        (let [payment (change-items! player-id (update-vals cost -))]
           (if (= :ok (:status payment))
-            (let [building (buildings/initialize-durability entry)]
+            (let [building (buildings/initialize-durability entry)
+                  before @world gathers @gathering]
               (alter world #(recalculate-match (assoc-in % [:objects position] building)))
               (if (match-finished? @world)
                 (ref-set gathering {})
                 (alter gathering dissoc player-id))
+              (events/append! (into (cond-> [:building-created]
+                                      (not= gathers @gathering) (conj :gather-cancelled))
+                                    (match-changes before @world)))
               {:status :ok :position position :building building})
             payment))
         (select-keys result [:status :code])))))
@@ -344,6 +383,7 @@
           (if next-world
             (do (ref-set world next-world)
                 (ref-set gathering {})
+                (events/append! [:match-started :score-changed])
                 {:status :ok})
             {:status :error :code :map-full}))))))
 
@@ -361,10 +401,13 @@
 
 (defn- damage-building! [anchor building damage]
   (let [hp (max 0 (- (:hp building) damage))
-        destroyed? (zero? hp)]
+        destroyed? (zero? hp)
+        before @world]
     (if destroyed?
       (alter world #(recalculate-match (update % :objects dissoc anchor)))
       (alter world assoc-in [:objects anchor :hp] hp))
+    (events/append! (into (cond-> [:building-attacked] destroyed? (conj :building-destroyed))
+                          (match-changes before @world)))
     {:status :ok :anchor anchor :building-id (:building-id building) :hp hp :destroyed? destroyed?}))
 
 (defn- apply-building-attack! [state player-id position building-id now last-hit]
@@ -409,8 +452,9 @@
                               :respawn-at (+ now-ms (:respawn-ms config/bandits))))
                    (assoc current :hp hp :target {:player player-id} :state :chase))))
         (when killed?
-          (doseq [[resource amount] (:reward config/bandits)] (collect-resource player-id resource amount))
+          (doseq [[resource amount] (:reward config/bandits)] (award-resource! player-id resource amount))
           (alter world update-in [:bandit-stats :bandits-killed] (fnil inc 0)))
+        (events/append! (cond-> [:bandit-attacked] killed? (conj :bandit-killed :inventory-changed)))
         {:status :ok :anchor position :bandit-id id :hp hp :destroyed? killed?}))))
 
 (defn- attack! [kind player-id position target-id attack-seq]
@@ -464,11 +508,12 @@
       (not (buildings/adjacent-to-building? player target)) (fail :too-far)
       (>= hp max-hp) (fail :building-at-full-hp)
       :else
-      (let [payment (change-player-items! player-id repair-payment)]
+      (let [payment (change-items! player-id repair-payment)]
         (if (= :ok (:status payment))
           (let [restored (min repair-hp (- max-hp hp))
                 new-hp (+ hp restored)]
             (alter world assoc-in [:objects anchor :hp] new-hp)
+            (events/append! [:building-repaired])
             {:status :ok :anchor anchor :building-id building-id :hp new-hp :restored-hp restored})
           payment)))))
 
@@ -514,12 +559,16 @@
       (let [id (:player target)
             player (get-in state [:players id])]
         (when (bandits/standing? player)
-          (let [hp (max 0 (- (:hp player (:hp config/player-combat)) damage))]
+          (let [hp (max 0 (- (:hp player (:hp config/player-combat)) damage))
+                gathering? (contains? @gathering id)]
             (alter world assoc-in [:players id :hp] hp)
             (alter world update-in [:bandit-stats :player-attacks] (fnil inc 0))
             (when (zero? hp)
               (alter world assoc-in [:players id :respawn-at] (+ now (:respawn-ms config/player-combat)))
-              (alter gathering dissoc id))))))))
+              (alter gathering dissoc id))
+            (events/append! (cond-> [:player-attacked]
+                              (zero? hp) (conj :player-downed)
+                              (and (zero? hp) gathering?) (conj :gather-cancelled)))))))))
 
 (defn tick-bandits!
   ([now] (tick-bandits! now (match-id @world)))
@@ -532,14 +581,16 @@
          (let [origin (if (= :red (:team player)) landscape/red-spawn layout/spawn-position)]
            (when-let [[x y] (spawn-cell @world origin)]
              (alter world update-in [:players id]
-                    #(-> % (assoc :x x :y y :hp (:hp config/player-combat)) (dissoc :respawn-at))))))
+                    #(-> % (assoc :x x :y y :hp (:hp config/player-combat)) (dissoc :respawn-at)))
+             (events/append! [:player-respawned]))))
        (when-let [due (seq (sort (for [[id npc] (:bandits @world) :when (bandits/due? npc now)] id)))]
          ;; Recompute occupancy once per transaction, then update it after each step.
          (let [blocked (volatile! (bandits/blocked-cells @world))]
            (doseq [id due]
              (let [state @world npc (get-in state [:bandits id])]
-               (when-let [{next-npc :npc attack :attack} (bandits/decide state npc @blocked now)]
+               (when-let [{next-npc :npc attack :attack event :event} (bandits/decide state npc @blocked now)]
                  (when (bandits/alive? npc) (vswap! blocked disj (bandits/position npc)))
                  (when (bandits/alive? next-npc) (vswap! blocked conj (bandits/position next-npc)))
                  (alter world assoc-in [:bandits id] next-npc)
+                 (when event (events/append! [event]))
                  (when attack (resolve-bandit-hit! attack now)))))))))))
