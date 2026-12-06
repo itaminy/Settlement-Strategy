@@ -10,6 +10,8 @@
 
 (defonce world (ref {:players {} :objects initial-objects}))
 
+(defonce gathering (ref {}))
+
 (defn get-world []
   @world)
 
@@ -65,6 +67,7 @@
             :else
             (do
               (alter world update-in [:players player-id] assoc :x x :y y)
+              (alter gathering dissoc player-id)
               {:status :ok})))))))
 
 (defn move-player [player-id direction]
@@ -96,3 +99,134 @@
     (change-player-items! player-id
                           (assoc (into {} (map (fn [[item n]] [item (- n)])) cost) tool 1))
     {:status :error :code :unknown-recipe}))
+
+(def heartbeat-timeout-ms 1500)
+
+(defn now-ns [] (System/nanoTime))
+
+(defn cancel-connection-gathers! [connection]
+  (dosync
+    (alter gathering #(into {} (remove (fn [[_ action]] (= connection (:connection action)))) %))))
+
+(defn- adjacent? [[x y] [tx ty]]
+  (= 1 (+ (abs (- x tx)) (abs (- y ty)))))
+
+(defn- active? [state id action now]
+  (let [player (get-in state [:players id])]
+    (and player
+         (<= (- now (:heartbeat action)) (* heartbeat-timeout-ms 1000000))
+         (= (:origin action) (players/position player))
+         (adjacent? (:origin action) (:position action))
+         (= (:object action) (get-in state [:objects (:position action)])))))
+
+(def ^:private yield-by-object {:tree :wood :stone :stone})
+
+(defn- progress [action now]
+  {:status :ok :operation-id (:operation-id action) :attempt-id (:attempt-id action)
+   :position (:position action) :resource (yield-by-object (:object action))
+   :duration-ms (:duration-ms action)
+   :elapsed-ms (min (:duration-ms action) (quot (- now (:started action)) 1000000))})
+
+(defn- gather-target [objects [x y :as origin] {:keys [resource-type position]}]
+  (let [matches? (fn [cell]
+                   (let [object (get objects cell)]
+                     (and (yield-by-object object)
+                          (or (nil? resource-type) (= resource-type object)))))]
+    (if position
+      (when (and (adjacent? origin position) (matches? position)) position)
+      (some #(when (matches? %) %)
+            [[(inc x) y] [(dec x) y] [x (inc y)] [x (dec y)]]))))
+
+(defn start-gather!
+  ([id connection attempt-id] (start-gather! id connection attempt-id {}))
+  ([id connection attempt-id {:keys [resource-type position] :as target}]
+   (dosync
+     (let [state (ensure world)
+           now (now-ns)
+           existing (get @gathering id)
+           player (get-in state [:players id])]
+       (cond
+         (nil? player) {:status :error :message "Player not found"}
+         (not (and (string? attempt-id) (<= 1 (count attempt-id) 128)))
+         {:status :error :code :invalid-attempt}
+         (and (contains? target :resource-type) (not (yield-by-object resource-type)))
+         {:status :error :code :invalid-resource-type}
+         (and (contains? target :position)
+              (not (and (vector? position) (= 2 (count position))
+                        (every? integer? position) (config/in-bounds? position))))
+         {:status :error :code :invalid-position}
+         (and existing (active? state id existing now))
+         (if (and (= connection (:connection existing)) (= attempt-id (:attempt-id existing)))
+           (if (= target (:target existing))
+             (progress existing now)
+             {:status :error :code :gather-attempt-conflict})
+           {:status :error :code :already-gathering})
+         :else
+         (let [origin (players/position player)]
+           (if-let [cell (gather-target (:objects state) origin target)]
+             (let [object (get-in state [:objects cell])
+                   items (:items (inventory/player-inventory player))
+                   duration (case object :tree (if (pos? (:axe items)) 1000 3000)
+                                         :stone (if (pos? (:pickaxe items)) 1500 4000))
+                   action {:operation-id (str (java.util.UUID/randomUUID)) :attempt-id attempt-id
+                           :connection connection :position cell :object object :origin origin :target target
+                           :started now :heartbeat now :duration-ms duration}]
+               (alter gathering assoc id action)
+               (progress action now))
+             (do
+               (alter gathering dissoc id)
+               (if (seq target)
+                 {:status :error :code :no-matching-resource}
+                 {:status :error :message "No resource nearby"})))))))))
+
+(defn cancel-gather! [id connection operation-id attempt-id]
+  (dosync
+    (let [action (get @gathering id)]
+      (when (and action (= connection (:connection action))
+                 (or (and operation-id (= operation-id (:operation-id action)))
+                     (and attempt-id (= attempt-id (:attempt-id action)))))
+        (alter gathering dissoc id))
+      {:status :ok :cancelled true})))
+
+(defn update-gather! [id connection operation-id finish?]
+  (dosync
+    (let [now (now-ns)
+          action (get @gathering id)
+          state (ensure world)]
+      (cond
+        (not (and action (= connection (:connection action)) (= operation-id (:operation-id action))))
+        {:status :error :code :no-active-gather}
+        (not (active? state id action now))
+        (do (alter gathering dissoc id) {:status :error :code :gather-cancelled})
+        (not finish?)
+        (do (alter gathering assoc-in [id :heartbeat] now) (progress action now))
+        (< (- now (:started action)) (* (:duration-ms action) 1000000))
+        (assoc (progress action now) :status :error :code :too-early)
+        :else
+        (let [{:keys [position object]} action
+              resource (yield-by-object object)]
+          (collect-resource id resource 1)
+          (alter world update :objects dissoc position)
+          (alter gathering #(into {} (remove (fn [[_ a]] (= position (:position a)))) %))
+          {:status :ok :completed true :resource resource :amount 1
+           :position position :object object})))))
+
+(defn restore-resource [position object]
+  (dosync
+    (cond
+      (not (yield-by-object object)) :invalid-resource
+      (not (config/in-bounds? position)) :invalid-position
+      (contains? (:objects @world) position) :exists
+      (player-at? @world position) :occupied
+      :else (do (alter world assoc-in [:objects position] object) :restored))))
+
+(defn wait-for-restore [milliseconds]
+  (Thread/sleep milliseconds))
+
+(defn schedule-resource-restore [position object]
+  (future
+    (wait-for-restore 30000)
+    (loop []
+      (when (= :occupied (restore-resource position object))
+        (wait-for-restore 1000)
+        (recur)))))

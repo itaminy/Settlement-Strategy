@@ -7,20 +7,26 @@
            [java.net InetAddress ServerSocket Socket SocketException]
            [java.nio.charset StandardCharsets]))
 
-(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool]}]
+(defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
     :state {:status :ok :world (world/get-world)}
     :register (auth/register! connection player-id name client-kind)
     :login (auth/login! connection player-id token server-instance)
     :collect (auth/failure :collect-disabled)
-    (:move :inventory :craft)
+    :gather (auth/failure :gather-disabled)
+    (:move :inventory :craft :gather-start :gather-heartbeat :gather-finish :gather-cancel)
     (dosync
       (ensure auth/state)
       (if-let [owner (auth/owner connection)]
         (if (or (nil? player-id) (= owner player-id))
           (case type
             :move (world/move-player-result owner direction)
+            :gather-start (world/start-gather! owner connection attempt-id
+                                               (select-keys message [:resource-type :position]))
+            :gather-heartbeat (world/update-gather! owner connection operation-id false)
+            :gather-finish (world/update-gather! owner connection operation-id true)
+            :gather-cancel (world/cancel-gather! owner connection operation-id attempt-id)
             :inventory (if-let [items (world/player-inventory owner)]
                          {:status :ok :inventory items}
                          (auth/failure :player-not-found))
@@ -50,7 +56,10 @@
                   reply (if request
                           (process-message socket request)
                           (auth/failure :invalid-message))]
-              (write-line! writer (protocol/write-message reply))
+              ;; Schedule only after the request transaction has committed.
+              (when (:completed reply)
+                (world/schedule-resource-restore (:position reply) (:object reply)))
+              (write-line! writer (protocol/write-message (dissoc reply :object)))
               (recur))))
         (finally
           (auth/disconnect! socket))))

@@ -52,5 +52,6 @@
 
 (defn disconnect! [connection]
   (dosync
+    (world/cancel-connection-gathers! connection)
     (when-let [id (owner connection)]
       (alter state update :sessions dissoc id))))

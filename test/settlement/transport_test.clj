@@ -12,7 +12,8 @@
 
 (use-fixtures :each
   (fn [test]
-    (with-redefs [auth/state (ref (auth/new-state))]
+    (with-redefs [auth/state (ref (auth/new-state))
+                  world/gathering (ref {})]
       (test))))
 
 (defn- local-client [port]
@@ -170,3 +171,43 @@
                      (get-in crafted [:world :players 1 :inventory :items]))))
             (is (= {:wood 0 :stone 0 :axe 0 :pickaxe 0}
                    (get-in (request b in-b {:type :inventory}) [:inventory :items])))))))))
+
+(deftest concurrent-tcp-gather-finishes-award-once-and-schedule-one-restore
+  (let [clock (atom 0)
+        scheduled (atom [])]
+    (with-redefs [world/world (ref {:players {} :objects {[1 0] :stone}})
+                  world/now-ns #(deref clock)
+                  world/schedule-resource-restore (fn [position object]
+                                                    (swap! scheduled conj [position object]))]
+      (with-server
+        (fn [port]
+          (with-open [a (local-client port) b (local-client port)]
+            (let [in-a (reader a) in-b (reader b)
+                  gate (CyclicBarrier. 2)]
+              (is (= :ok (:status (request a in-a {:type :register :player-id 1 :name "A"}))))
+              (is (= :ok (:status (request b in-b {:type :register :player-id 2 :name "B"}))))
+              (dosync
+                (alter world/world update-in [:players 1] assoc :x 0 :y 0)
+                (alter world/world update-in [:players 2] assoc :x 2 :y 0))
+              (let [start {:type :gather-start :attempt-id "start" :position [1 0] :resource-type :stone}
+                    op-a (:operation-id (request a in-a start))
+                    op-b (:operation-id (request b in-b start))
+                    finish (fn [socket input operation]
+                             (future (.await gate 3 TimeUnit/SECONDS)
+                                     (request socket input {:type :gather-finish :operation-id operation})))]
+                (is (and (string? op-a) (string? op-b) (not= op-a op-b)))
+                (is (= :wrong-player (:code (request b in-b {:type :gather-finish :player-id 1 :operation-id op-a}))))
+                (doseq [ms [1000 2000 3000]]
+                  (reset! clock (* ms 1000000))
+                  (is (= :ok (:status (request a in-a {:type :gather-heartbeat :operation-id op-a}))))
+                  (is (= :ok (:status (request b in-b {:type :gather-heartbeat :operation-id op-b})))))
+                (reset! clock 4000000000)
+                (let [left (finish a in-a op-a)
+                      right (finish b in-b op-b)
+                      replies [(deref left 6000 {}) (deref right 6000 {})]]
+                  (is (= {:ok 1 :error 1} (frequencies (map :status replies))))
+                  (is (= [:no-active-gather] (keep :code replies)))
+                  (is (= 1 (reduce + (map #(get-in (world/player-inventory %) [:items :stone]) [1 2]))))
+                  (is (= [[[1 0] :stone]] @scheduled))
+                  (is (= :no-active-gather (:code (request a in-a {:type :gather-finish :operation-id op-a}))))
+                  (is (nil? (get-in (world/get-world) [:objects [1 0]]))))))))))))
