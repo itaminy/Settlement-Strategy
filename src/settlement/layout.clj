@@ -1,5 +1,9 @@
 (ns settlement.layout
-  (:require [settlement.config :as config]
+  (:require [clojure.set :as set]
+            [settlement.canyon-system :as canyon]
+            [settlement.config :as config]
+            [settlement.mountain-system :as mountain]
+            [settlement.southern :as southern]
             [settlement.landscape :as landscape]))
 
 (def spawn-position [23 25])
@@ -53,6 +57,49 @@
         [dx dy kind] [[-1 -1 :tree] [1 1 :stone]]]
     [[(+ x dx) (+ y dy)] kind]))
 
+(defn- regional-candidates [seed objects]
+  (let [southern-walls (keep (fn [[cell info]] (when (:candidate info) cell))
+                             (southern/field objects road-cells))
+        mountain-walls (when (mountain/regional? seed)
+                         (filter #(>= (mountain/surface-height %) 0.8)
+                                 (filter mountain/southwest? (landscape/cells))))
+        canyon-walls (when (canyon/active? seed)
+                       (filter #(or (canyon/arch-supports %)
+                                    (> (canyon/ravine-depth %) 0.95)
+                                    (canyon/candidate-wall? %))
+                               (filter (fn [[x y :as cell]]
+                                         (and (>= x (first canyon/origin))
+                                              (>= y (second canyon/origin))
+                                              (canyon/region? cell)))
+                                       (landscape/cells))))
+        reserved (into (into road-cells (filter start-area? (landscape/cells)))
+                       (when (canyon/active? seed)
+                         (concat canyon/decks canyon/bridge-approaches canyon/portal
+                                 (keys canyon/lifts))))
+        reserved (into reserved (when (mountain/regional? seed)
+                                  (mapcat #(concat (:steps %) (:platform %)) mountain/stairways)))]
+    (into #{} (remove #(or (reserved %) (objects %)))
+          (concat southern-walls mountain-walls canyon-walls))))
+
+(defn- add-regional-collisions [seed objects]
+  (let [initial-reach (reachable-cells objects spawn-position)
+        entrances (vec (for [[cell kind] objects
+                             :when (#{:tree :stone} kind)
+                             :let [approaches (filter initial-reach (neighbors cell))]
+                             :when (seq approaches)]
+                         approaches))]
+    ;; Reopen only walls that separate the original playable area or resource approaches.
+    (loop [walls (regional-candidates seed objects)]
+      (let [placed (into objects (zipmap walls (repeat :terrain-blocked)))
+            reached (reachable-cells placed spawn-position)
+            stranded (set/difference initial-reach reached walls)
+            cuts (into #{} (filter walls)
+                       (concat (mapcat neighbors stranded)
+                               (mapcat identity (remove #(some reached %) entrances))))]
+        (if (seq cuts)
+          (recur (set/difference walls cuts))
+          placed)))))
+
 (defn generate-objects
   ([] (generate-objects config/world-seed))
   ([seed]
@@ -62,6 +109,6 @@
                                           (not (contains? road-cells cell)))]
                            [cell :water]))
            deposits (remove (comp road-cells first) (resource-placements))]
-       (into (into water deposits) (starting-resources))))))
+       (add-regional-collisions seed (into (into water deposits) (starting-resources)))))))
 
 (def initial-objects (generate-objects))

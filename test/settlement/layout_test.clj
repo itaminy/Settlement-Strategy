@@ -1,6 +1,8 @@
 (ns settlement.layout-test
   (:require [clojure.test :refer [deftest is]]
             [settlement.config :as config]
+            [settlement.canyon-system :as canyon]
+            [settlement.mountain-system :as mountain]
             [settlement.landscape :as landscape]
             [settlement.layout :as layout]))
 
@@ -25,5 +27,27 @@
         (is (= :tree (objects [(dec x) (dec y)])))
         (is (= :stone (objects [(inc x) (inc y)]))))
       (is (every? (fn [[cell kind]]
-                    (or (= :water kind) (some reachable (layout/neighbors cell))))
+                    (or (#{:water :terrain-blocked} kind) (some reachable (layout/neighbors cell))))
                   objects)))))
+
+
+(deftest regional-obstacles-preserve-mountain-and-canyon-access
+  (let [seed mountain/baked-seed
+        objects (layout/generate-objects seed)
+        reached (layout/reachable-cells objects layout/spawn-position)
+        walls (set (keep (fn [[p kind]] (when (= :terrain-blocked kind) p)) objects))]
+    (binding [landscape/*seed* seed]
+      (is (some #(and (mountain/southwest? %) (>= (mountain/surface-height %) 0.8)) walls))
+      (is (some #(and (canyon/region? %) (> (canyon/ravine-depth %) 0.95)) walls))
+      (is (not-any? walls canyon/decks))
+      (is (every? reached canyon/portal))
+      (is (every? reached (remove #(= :water (objects %)) canyon/decks)))
+      (is (every? reached (mapcat :steps mountain/stairways))))
+    (doseq [seed [-1 0 1 592321 8675309]]
+      (let [objects (layout/generate-objects seed)
+            reached (layout/reachable-cells objects layout/spawn-position)]
+        (is (= objects (layout/generate-objects seed)))
+        (is (every? reached (remove objects (landscape/cells))))
+        (is (every? (fn [[p kind]]
+                      (or (not (#{:tree :stone} kind)) (some reached (layout/neighbors p))))
+                    objects))))))

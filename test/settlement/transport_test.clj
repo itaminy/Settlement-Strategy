@@ -4,7 +4,8 @@
             [settlement.framing :as framing]
             [settlement.protocol :as protocol]
             [settlement.server :as server]
-            [settlement.world :as world])
+            [settlement.world :as world]
+            [settlement.layout :as layout])
   (:import [java.io BufferedReader InputStreamReader]
            [java.net InetAddress ServerSocket Socket]
            [java.nio.charset StandardCharsets]
@@ -501,3 +502,34 @@
               (is (= :stale-match (:code (ask (assoc move :match-id 0)))))
               (is (= :ok (:status (ask (assoc move :match-id 1)))))
               (is (= :bot-cooldown (:code (ask (assoc move :match-id 1))))))))))))
+
+
+(deftest tcp-regional-wall-is-an-obstacle-in-both-protocols
+  (let [objects (layout/generate-objects 592321)
+        [wall approach direction]
+        (first (for [[[x y :as wall] kind] (sort-by key objects)
+                     :when (= kind :terrain-blocked)
+                     [direction [dx dy]] [[:right [1 0]] [:left [-1 0]] [:down [0 1]] [:up [0 -1]]]
+                     :let [approach [(- x dx) (- y dy)]]
+                     :when (some #{approach} (layout/neighbors wall))
+                     :when (not (objects approach))]
+                 [wall approach direction]))
+        russian {:right "вправо" :left "влево" :down "вниз" :up "вверх"}]
+    (is (some? wall))
+    (with-redefs [world/world (ref {:players {} :objects objects})]
+      (with-server
+        (fn [port]
+          (with-open [socket (local-client port)]
+            (let [input (reader socket)
+                  ask #(request socket input %)]
+              (is (= :ok (:status (ask {:type :register :player-id 1 :name "Explorer"}))))
+              (dosync (alter world/world update-in [:players 1] assoc
+                             :x (first approach) :y (second approach)))
+              (is (= :terrain-blocked (get-in (ask {:type :state}) [:world :objects wall])))
+              (is (= :object-blocked (:code (ask {:type :move :direction direction}))))
+              (is (= :object-blocked (:code (ask {:type :build-check :building-type :fence :position wall}))))
+              (send! socket "текст 1\n")
+              (is (= :text (:mode (reply input))))
+              (send! socket (str "иди " (russian direction) "\n"))
+              (is (= "reply v=1 error code=object-blocked" (.readLine input)))
+              (is (= approach ((juxt :x :y) (get-in @world/world [:players 1])))))))))))
