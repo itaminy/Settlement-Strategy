@@ -16,6 +16,29 @@
 (def ^:private match-commands
   #{:move :craft :build :build-check :attack-building :attack-bandit :repair-building :gather-start :gather-heartbeat :gather-finish :gather-cancel})
 
+(def ^:private paced-commands
+  #{:move :gather-start :craft :build :attack-building :attack-bandit :repair-building})
+
+(defn- run-paced! [state owner connection {:keys [type attack-seq repair-seq attempt-id]} action]
+  (if (and (paced-commands type) (contains? (:bot-players state) owner))
+    (let [now (world/now-ns)
+          replay? (case type
+                    (:attack-building :attack-bandit)
+                    (and (integer? attack-seq)
+                         (<= attack-seq (get-in state [:building-attacks owner :seq] 0)))
+                    :repair-building
+                    (and (integer? repair-seq)
+                         (<= repair-seq (get-in state [:building-repairs owner :seq] 0)))
+                    :gather-start (world/active-gather-retry? state owner connection attempt-id now)
+                    false)]
+      (if (or replay? (world/bot-cooled-down? state owner type now))
+        (let [result (action)]
+          (when (and (not replay?) (= :ok (:status result)))
+            (world/record-bot-command! owner type (world/now-ns)))
+          result)
+        (auth/failure :bot-cooldown)))
+    (action)))
+
 (defn- process-message [connection {:keys [type player-id name direction token server-instance client-kind tool attempt-id operation-id building-type position match-id building-id bandit-id attack-seq repair-seq include-building-sequences include-world-version] :as message}]
   (case type
     :hello {:status :ok :server-instance (:instance @auth/state)}
@@ -48,28 +71,29 @@
                    (not= match-id id)) (auth/failure :stale-match)
               (and (match-commands type) (world/match-finished? state)) world/match-finished-result
               :else
-              (case type
-                :restart-match (let [result (world/restart-match! owner match-id)]
-                                 (cond-> result
-                                   (= :ok (:status result)) (assoc :world (world/get-world))))
-                :move (world/move-player-result owner direction)
-                :build-check (world/check-build owner building-type position)
-                :build (assoc (world/build! owner building-type position) :world (world/get-world))
-                :attack-building (assoc (world/attack-building! owner position building-id attack-seq)
+              (run-paced! state owner connection message
+                #(case type
+                  :restart-match (let [result (world/restart-match! owner match-id)]
+                                   (cond-> result
+                                     (= :ok (:status result)) (assoc :world (world/get-world))))
+                  :move (world/move-player-result owner direction)
+                  :build-check (world/check-build owner building-type position)
+                  :build (assoc (world/build! owner building-type position) :world (world/get-world))
+                  :attack-building (assoc (world/attack-building! owner position building-id attack-seq)
+                                          :world (world/get-world))
+                  :attack-bandit (assoc (world/attack-bandit! owner position bandit-id attack-seq)
                                         :world (world/get-world))
-                :attack-bandit (assoc (world/attack-bandit! owner position bandit-id attack-seq)
-                                      :world (world/get-world))
-                :repair-building (assoc (world/repair-building! owner position building-id repair-seq)
-                                        :world (world/get-world))
-                :gather-start (world/start-gather! owner connection attempt-id
-                                                   (select-keys message [:resource-type :position]))
-                :gather-heartbeat (world/update-gather! owner connection operation-id false)
-                :gather-finish (world/update-gather! owner connection operation-id true)
-                :gather-cancel (world/cancel-gather! owner connection operation-id attempt-id)
-                :inventory (if-let [items (world/player-inventory owner)]
-                             {:status :ok :inventory items}
-                             (auth/failure :player-not-found))
-                :craft (assoc (world/craft! owner tool) :world (world/get-world)))))
+                  :repair-building (assoc (world/repair-building! owner position building-id repair-seq)
+                                          :world (world/get-world))
+                  :gather-start (world/start-gather! owner connection attempt-id
+                                                     (select-keys message [:resource-type :position]))
+                  :gather-heartbeat (world/update-gather! owner connection operation-id false)
+                  :gather-finish (world/update-gather! owner connection operation-id true)
+                  :gather-cancel (world/cancel-gather! owner connection operation-id attempt-id)
+                  :inventory (if-let [items (world/player-inventory owner)]
+                               {:status :ok :inventory items}
+                               (auth/failure :player-not-found))
+                  :craft (assoc (world/craft! owner tool) :world (world/get-world))))))
           (auth/failure :wrong-player))
         (auth/failure :not-authenticated)))
     (auth/failure :unknown-command)))

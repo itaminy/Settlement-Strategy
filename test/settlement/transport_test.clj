@@ -418,3 +418,86 @@
                 (is (= "reply v=1 error code=no-active-gather" (text finish)))
                 (is (= 1 (get-in (request b in-b {:type :state}) [:world :resources :wood])))
                 (is (= [[[24 25] :tree 0]] @restores))))))))))
+
+
+(deftest tcp-bot-cooldown-survives-reconnection-and-protocol-switch
+  (let [clock (atom 1000000000)]
+    (with-redefs [world/world (ref {:players {} :objects {}})
+                  world/now-ns (fn [] @clock)]
+      (with-server
+        (fn [port]
+          (with-open [bot (local-client port) other (local-client port)]
+            (let [in-bot (reader bot) in-other (reader other)
+                  registered (request bot in-bot {:type :register :player-id 2 :name "Bot" :client-kind :prolog})
+                  login (assoc (select-keys registered [:token :server-instance]) :type :login :player-id 2)
+                  move {:type :move :direction :down}
+                  frame (str (protocol/write-message move) "\n")]
+              (is (= :ok (:status registered)))
+              (send! bot (str frame frame))
+              (is (= :ok (:status (reply in-bot))))
+              (is (= :bot-cooldown (:code (reply in-bot))))
+              (is (= :already-connected (:code (request other in-other login))))
+              (is (= :ok (:status (request other in-other {:type :register :player-id 1 :name "Human"}))))
+              (is (= :wrong-player (:code (request other in-other (assoc move :player-id 2)))))
+              (dotimes [_ 2]
+                (is (= :ok (:status (request other in-other (assoc move :direction :right))))))
+              (is (not-any? (set (keys (:world (request other in-other {:type :state}))))
+                            [:bot-players :bot-command-times]))
+              (.shutdownOutput bot)
+              (is (nil? (.readLine in-bot)))
+              (with-open [first-login (local-client port) second-login (local-client port)]
+                (let [sockets [first-login second-login]
+                      inputs (mapv reader sockets)
+                      barrier (CyclicBarrier. 2)
+                      attempts (mapv (fn [socket input]
+                                       (future
+                                         (.await barrier 5 TimeUnit/SECONDS)
+                                         (request socket input login)))
+                                     sockets inputs)
+                      results (mapv #(deref % 6000 ::timeout) attempts)
+                      winner (if (= :ok (:status (first results))) 0 1)
+                      again (sockets winner)
+                      input (inputs winner)]
+                  (is (= #{:ok :already-connected}
+                         (set (map #(or (:code %) (:status %)) results))))
+                  (is (= :bot-cooldown (:code (request again input move))))
+                  (send! again "текст 1\n")
+                  (is (= :text (:mode (reply input))))
+                  (swap! clock + 349000000)
+                  (send! again "иди вниз\n")
+                  (is (= "reply v=1 error code=bot-cooldown" (.readLine input)))
+                  (swap! clock + 1000000)
+                  (send! again "иди вниз\n")
+                  (is (.startsWith (.readLine input) "reply v=1 ok move ")))))))))))
+
+(deftest tcp-bot-action-and-build-delays-reset-with-match
+  (let [clock (atom 1000000000)]
+    (with-redefs [world/world (ref {:players {} :objects {}})
+                  world/now-ns (fn [] @clock)]
+      (with-server
+        (fn [port]
+          (with-open [bot (local-client port)]
+            (let [input (reader bot)
+                  ask #(request bot input %)
+                  craft {:type :craft :tool :axe}
+                  build {:type :build :building-type :fence :position [11 10]}
+                  move {:type :move :direction :down}]
+              (is (= :ok (:status (ask {:type :register :player-id 2 :name "Bot" :client-kind :prolog}))))
+              (dosync (alter world/world update-in [:players 2] assoc :x 10 :y 10))
+              (world/change-player-items! 2 {:wood 30 :stone 30})
+              (is (= :ok (:status (ask craft))))
+              (swap! clock + 699000000)
+              (is (= :bot-cooldown (:code (ask build))))
+              (swap! clock + 1000000)
+              (is (= :ok (:status (ask build))))
+              (swap! clock + 1999000000)
+              (is (= :bot-cooldown (:code (ask move))))
+              (is (= :bot-cooldown (:code (ask (assoc craft :tool :pickaxe)))))
+              (swap! clock + 1000000)
+              (is (= :ok (:status (ask move))))
+              (dosync (alter world/world assoc :match {:phase :finished :scores {:blue 100 :red 0} :winner :blue}))
+              (is (= :match-finished (:code (ask move))))
+              (is (= :ok (:status (ask {:type :restart-match :match-id 0}))))
+              (is (= :stale-match (:code (ask (assoc move :match-id 0)))))
+              (is (= :ok (:status (ask (assoc move :match-id 1)))))
+              (is (= :bot-cooldown (:code (ask (assoc move :match-id 1))))))))))))

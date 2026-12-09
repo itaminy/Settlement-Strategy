@@ -18,3 +18,14 @@
               :safe-distance 5 :reward {:wood 5 :stone 3}})
 
 (def player-combat {:hp 100 :respawn-ms 15000})
+
+(def bot-timing-ms
+  (into {} (for [[kind variable fallback minimum] [[:move "SETTLEMENT_BOT_MOVE_MS" 350 1]
+                                                  [:action "SETTLEMENT_BOT_ACTION_MS" 700 700]
+                                                  [:after-build "SETTLEMENT_BOT_BUILD_MS" 2000 1]]]
+             [kind (if-let [value (System/getenv variable)]
+                     (let [milliseconds (parse-long value)]
+                       (when-not (and milliseconds (<= minimum milliseconds 60000))
+                         (throw (ex-info "Invalid bot timing" {:variable variable :minimum minimum})))
+                       milliseconds)
+                     fallback)])))

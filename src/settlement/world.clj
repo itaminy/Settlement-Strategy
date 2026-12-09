@@ -53,10 +53,29 @@
 
 (defonce gathering (ref {}))
 
+(defn bot-cooled-down? [state id type now]
+  (let [times (get-in state [:bot-command-times id])
+        enough-time? (fn [clock delay]
+                       (if-let [then (get times clock)]
+                         (>= (unchecked-subtract (long now) (long then))
+                             (* 1000000 (config/bot-timing-ms delay)))
+                         true))]
+    (or (not (contains? (:bot-players state) id))
+        (and (enough-time? :build :after-build)
+             (if (= type :move) (enough-time? :move :move)
+                 (enough-time? :action :action))))))
+
+(defn record-bot-command! [id type now]
+  (when (contains? (:bot-players @world) id)
+    (alter world update-in [:bot-command-times id] assoc
+           (if (= type :move) :move :action) now)
+    (when (= type :build)
+      (alter world assoc-in [:bot-command-times id :build] now))))
+
 (defn get-world []
   (let [state @world]
     (-> state
-        (dissoc :match-started-at :match-ended-at :building-attacks :building-repairs)
+        (dissoc :match-started-at :match-ended-at :bot-players :bot-command-times :building-attacks :building-repairs)
         (assoc :match (:match state initial-match)
                :match-id (match-id state)
                :match-duration-ms (or (duration-ms state) 0)))))
@@ -92,6 +111,8 @@
              (alter world assoc-in [:players player-id]
                     (cond-> {:name name :x x :y y :inventory inventory/empty-inventory}
                       team (assoc :team team)))
+             (when (= :red team)
+               (alter world update :bot-players (fnil conj #{}) player-id))
              true)))))))
 
 (defn move-player-result [player-id direction]
@@ -201,6 +222,12 @@
          (adjacent? (:origin action) (:position action))
          (= (:object action) (get-in state [:objects (:position action)])))))
 
+(defn active-gather-retry? [state id connection attempt-id now]
+  (when-let [action (get @gathering id)]
+    (and (= connection (:connection action))
+         (= attempt-id (:attempt-id action))
+         (active? state id action now))))
+
 (def ^:private yield-by-object {:tree :wood :stone :stone})
 
 (defn- progress [action now]
@@ -291,10 +318,13 @@
         (do (alter gathering assoc-in [id :heartbeat] now) (progress action now))
         (< (- now (:started action)) (* (:duration-ms action) 1000000))
         (assoc (progress action now) :status :error :code :too-early)
+        (not (bot-cooled-down? state id :gather-finish now))
+        {:status :error :code :bot-cooldown}
         :else
         (let [{:keys [position object]} action
               resource (yield-by-object object)]
           (award-resource! id resource 1)
+          (record-bot-command! id :gather-finish now)
           (alter world update :objects dissoc position)
           (alter gathering #(into {} (remove (fn [[_ a]] (= position (:position a)))) %))
           (events/append! [:gather-finished :resource-removed])
@@ -377,6 +407,7 @@
                         (cond-> {:players {} :objects initial-objects :resources {:wood 0 :stone 0} :match initial-match :match-id (inc id)
                                  :match-started-at now
                                  :previous-match {:id id :result (:match state) :duration-ms (duration-ms state)}}
+                          (:bot-players state) (assoc :bot-players (:bot-players state))
                           (:bandits state) (assoc :bandits (bandits/new-roster now) :bandit-stats {})
                           (:bandit-stats state) (assoc-in [:previous-match :bandit-stats] (:bandit-stats state))))
                       (sort-by key (:players state)))]
