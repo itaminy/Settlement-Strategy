@@ -5,7 +5,8 @@
             [settlement.protocol :as protocol]
             [settlement.server :as server]
             [settlement.world :as world]
-            [settlement.layout :as layout])
+            [settlement.layout :as layout]
+            [settlement.landscape :as landscape])
   (:import [java.io BufferedReader InputStreamReader]
            [java.net InetAddress ServerSocket Socket]
            [java.nio.charset StandardCharsets]
@@ -533,3 +534,31 @@
               (send! socket (str "иди " (russian direction) "\n"))
               (is (= "reply v=1 error code=object-blocked" (.readLine input)))
               (is (= approach ((juxt :x :y) (get-in @world/world [:players 1])))))))))))
+
+
+(deftest tcp-player-crosses-a-bridge-but-cannot-enter-open-water
+  (let [terrain (landscape/generate 592321)
+        objects (layout/generate-objects 592321)
+        [[_ y] {:keys [west east]}] (first (filter #(= 25 (second (key %))) (:bridges terrain)))
+        [water [x row] direction]
+        (first (for [[wx wy :as cell] (sort (keys (:water-blocks terrain)))
+                     [direction [dx dy]] [[:right [1 0]] [:left [-1 0]] [:down [0 1]] [:up [0 -1]]]
+                     :let [adjacent [(- wx dx) (- wy dy)]]
+                     :when (and (some #{adjacent} (layout/neighbors cell)) (not (objects adjacent)))]
+                 [cell adjacent direction]))]
+    (with-redefs [world/world (ref {:players {} :objects objects})]
+      (with-server
+        (fn [port]
+          (with-open [socket (local-client port)]
+            (let [input (reader socket)
+                  ask #(request socket input %)]
+              (is (= :ok (:status (ask {:type :register :player-id 1 :name "Explorer"}))))
+              (dosync (alter world/world update-in [:players 1] assoc :x west :y y))
+              (is (= :protected-area (:code (ask {:type :build-check :building-type :fence
+                                                   :position [(inc west) y]}))))
+              (dotimes [_ (- east west)]
+                (is (= :ok (:status (ask {:type :move :direction :right})))))
+              (is (= [east y] ((juxt :x :y) (get-in (ask {:type :state}) [:world :players 1]))))
+              (dosync (alter world/world update-in [:players 1] assoc :x x :y row))
+              (is (= :water (get-in (ask {:type :state}) [:world :objects water])))
+              (is (= :object-blocked (:code (ask {:type :move :direction direction})))))))))))

@@ -36,7 +36,8 @@
         objects (layout/generate-objects seed)
         reached (layout/reachable-cells objects layout/spawn-position)
         walls (set (keep (fn [[p kind]] (when (= :terrain-blocked kind) p)) objects))]
-    (binding [landscape/*seed* seed]
+    (binding [landscape/*seed* seed
+              landscape/*landscape* (landscape/generate seed)]
       (is (some #(and (mountain/southwest? %) (>= (mountain/surface-height %) 0.8)) walls))
       (is (some #(and (canyon/region? %) (> (canyon/ravine-depth %) 0.95)) walls))
       (is (not-any? walls canyon/decks))
@@ -47,7 +48,26 @@
       (let [objects (layout/generate-objects seed)
             reached (layout/reachable-cells objects layout/spawn-position)]
         (is (= objects (layout/generate-objects seed)))
-        (is (every? reached (remove objects (landscape/cells))))
+        (let [terrain (landscape/generate seed)
+              water (apply dissoc (:water-blocks terrain) layout/road-cells)
+              connected (layout/reachable-cells water layout/spawn-position)]
+          ;; Dry islets encircled by lakes stay outside the playable component.
+          (is (empty? (remove #(or (objects %) (reached %)) connected)))
+          (is (every? reached (:bridge-cells terrain)))
+          (is (= water (into {} (filter #(= :water (val %))) objects))))
         (is (every? (fn [[p kind]]
                       (or (not (#{:tree :stone} kind)) (some reached (layout/neighbors p))))
                     objects))))))
+
+
+(deftest original-water-and-biomes-on-release-seed
+  (let [seed 592321
+        terrain (landscape/generate seed)
+        objects (layout/generate-objects seed)
+        biomes (into #{} (map landscape/classify) (vals (:climate terrain)))]
+    (is (= terrain (landscape/generate seed)))
+    (is (not= (:shore-masks terrain) (:shore-masks (landscape/generate 42))))
+    (is (every? biomes [:conifer :deciduous :plains :swamp :mountains :snow :desert]))
+    (is (= 10000 (count (:shore-masks terrain))))
+    (is (every? #(= :water (objects %)) [[49 70] [24 69] [90 79] [75 89]]))
+    (is (every? (set (map second (keys (:bridges terrain)))) landscape/crossings))))

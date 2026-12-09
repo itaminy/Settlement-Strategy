@@ -72,7 +72,7 @@
                                               (>= y (second canyon/origin))
                                               (canyon/region? cell)))
                                        (landscape/cells))))
-        reserved (into (into road-cells (filter start-area? (landscape/cells)))
+        reserved (into (into (into road-cells (:bridge-cells landscape/*landscape*)) (filter start-area? (landscape/cells)))
                        (when (canyon/active? seed)
                          (concat canyon/decks canyon/bridge-approaches canyon/portal
                                  (keys canyon/lifts))))
@@ -103,12 +103,14 @@
 (defn generate-objects
   ([] (generate-objects config/world-seed))
   ([seed]
-   (binding [landscape/*seed* seed]
-     (let [water (into {} (for [cell (landscape/cells)
-                               :when (and (landscape/water? cell)
-                                          (not (contains? road-cells cell)))]
-                           [cell :water]))
-           deposits (remove (comp road-cells first) (resource-placements))]
-       (add-regional-collisions seed (into (into water deposits) (starting-resources)))))))
+   (let [terrain (if (= seed config/world-seed) landscape/active (landscape/generate seed))]
+     (binding [landscape/*seed* seed
+               landscape/*landscape* terrain]
+       (let [water (apply dissoc (:water-blocks terrain) road-cells)
+             dry-reach (reachable-cells water spawn-position)
+             reserved (into road-cells (:bridge-cells terrain))
+             deposits (filter (fn [[cell _]] (and (dry-reach cell) (not (reserved cell))))
+                              (resource-placements))]
+         (add-regional-collisions seed (into (into water deposits) (starting-resources))))))))
 
 (def initial-objects (generate-objects))
