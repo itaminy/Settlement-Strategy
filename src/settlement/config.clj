@@ -1,5 +1,8 @@
 (ns settlement.config)
 
+(def settlement-design?
+  (= "7.3.2" (System/getProperty "settlement.world.version" "7.3.2")))
+
 (def world-width 100)
 (def world-height 100)
 (def tile-size 64)

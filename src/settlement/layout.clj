@@ -4,6 +4,7 @@
             [settlement.config :as config]
             [settlement.mountain-system :as mountain]
             [settlement.southern :as southern]
+            [settlement.settlement-design :as design]
             [settlement.landscape :as landscape]))
 
 (def spawn-position [23 25])
@@ -100,17 +101,37 @@
           (recur (set/difference walls cuts))
           placed)))))
 
-(defn generate-objects
-  ([] (generate-objects config/world-seed))
-  ([seed]
-   (let [terrain (if (= seed config/world-seed) landscape/active (landscape/generate seed))]
-     (binding [landscape/*seed* seed
-               landscape/*landscape* terrain]
-       (let [water (apply dissoc (:water-blocks terrain) road-cells)
-             dry-reach (reachable-cells water spawn-position)
-             reserved (into road-cells (:bridge-cells terrain))
-             deposits (filter (fn [[cell _]] (and (dry-reach cell) (not (reserved cell))))
-                              (resource-placements))]
-         (add-regional-collisions seed (into (into water deposits) (starting-resources))))))))
+(defn generate-world [seed]
+  (let [terrain (if (= seed config/world-seed) landscape/active (landscape/generate seed))]
+    (binding [landscape/*seed* seed
+              landscape/*landscape* terrain]
+      (let [water (apply dissoc (:water-blocks terrain) road-cells)
+            dry-reach (reachable-cells water spawn-position)
+            roads (into road-cells (:bridge-cells terrain))
+            deposits (filter (fn [[cell _]] (and (dry-reach cell) (not (roads cell))))
+                             (resource-placements))
+            objects (add-regional-collisions seed (into (into water deposits) (starting-resources)))
+            reserved (into roads (filter start-area? (landscape/cells)))
+            town (design/plan objects roads reserved reachable-cells neighbors seed)]
+        {:objects (if town (:objects town) objects) :roads roads :settlement town}))))
 
-(def initial-objects (generate-objects))
+(def ^:private active-world (generate-world config/world-seed))
+
+(defn generate-objects
+  ([] (:objects active-world))
+  ([seed] (:objects (generate-world seed))))
+
+(def initial-objects (:objects active-world))
+(def settlement-placements (get-in active-world [:settlement :placements] {}))
+(def settlement-surfaces (get-in active-world [:settlement :surfaces] {}))
+(def settlement-districts (get-in active-world [:settlement :districts] {}))
+(def settlement-clearing (get-in active-world [:settlement :clearing] #{}))
+(def settlement-moved-resources (get-in active-world [:settlement :moved] {}))
+
+(def settlement-access
+  (if (seq settlement-placements)
+    (into (set (keys settlement-surfaces))
+          (filter #(not (initial-objects %)))
+          (concat (mapcat #(cons % (neighbors %)) design/exits)
+                  (keep :door (vals settlement-placements))))
+    #{}))

@@ -6,7 +6,8 @@
             [settlement.server :as server]
             [settlement.world :as world]
             [settlement.layout :as layout]
-            [settlement.landscape :as landscape])
+            [settlement.landscape :as landscape]
+            [settlement.settlement-design :as design])
   (:import [java.io BufferedReader InputStreamReader]
            [java.net InetAddress ServerSocket Socket]
            [java.nio.charset StandardCharsets]
@@ -562,3 +563,28 @@
               (dosync (alter world/world update-in [:players 1] assoc :x x :y row))
               (is (= :water (get-in (ask {:type :state}) [:world :objects water])))
               (is (= :object-blocked (:code (ask {:type :move :direction direction})))))))))))
+
+
+(deftest tcp-town-gate-streets-and-neutral-multicell-collisions
+  (let [objects (layout/generate-objects 592321)]
+    (with-redefs [world/world (ref {:players {} :objects objects})]
+      (with-server
+        (fn [port]
+          (with-open [socket (local-client port)]
+            (let [input (reader socket)
+                  ask #(request socket input %)]
+              (is (= :ok (:status (ask {:type :register :player-id 1 :name "Traveler"}))))
+              (dosync (alter world/world update-in [:players 1] assoc :x 76 :y 23))
+              (doseq [direction (concat (repeat 12 :up) (repeat 6 :right))]
+                (is (= :ok (:status (ask {:type :move :direction direction})))))
+              (let [state (:world (ask {:type :state}))]
+                (is (= design/square ((juxt :x :y) (get-in state [:players 1]))))
+                (is (= :terrain-blocked (get-in state [:objects [83 11]])))
+                (is (= {:blue 0 :red 0} (get-in state [:match :scores]))))
+              (is (= :object-blocked (:code (ask {:type :move :direction :right}))))
+              (is (= :protected-area (:code (ask {:type :build-check :building-type :fence
+                                                   :position [81 11]}))))
+              (send! socket "текст 1\n")
+              (is (= :text (:mode (reply input))))
+              (send! socket "иди вправо\n")
+              (is (= "reply v=1 error code=object-blocked" (.readLine input))))))))))
