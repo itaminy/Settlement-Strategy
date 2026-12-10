@@ -1,0 +1,95 @@
+(ns settlement.buildings
+  (:require [settlement.config :as config]
+            [settlement.layout :as layout]
+            [settlement.landscape :as landscape]
+            [settlement.inventory :as inventory]))
+
+(def catalog
+  {:fence {:name "Деревянный забор" :size [1 1] :cost {:wood 2} :max-hp 50 :points 0}
+   :house {:name "Деревянный дом" :size [2 2] :cost {:wood 15 :stone 10} :max-hp 200 :points 15}
+   :watchtower {:name "Сторожевая башня" :size [2 1] :cost {:wood 10 :stone 8} :max-hp 150 :points 10}
+   :sawmill {:name "Лесопилка" :size [2 2] :cost {:wood 20 :stone 10} :max-hp 240 :points 20}
+   :mine {:name "Шахта" :size [2 1] :cost {:wood 10 :stone 20} :max-hp 260 :points 20}})
+
+(defn building? [object] (and (map? object) (= :building (:type object))))
+
+(defn initialize-durability [object]
+  (if-let [max-hp (and (building? object) (get-in catalog [(:kind object) :max-hp]))]
+    (let [max-hp (or (:max-hp object) max-hp)]
+      (cond-> object
+        (nil? (:building-id object)) (assoc :building-id (random-uuid))
+        (nil? (:hp object)) (assoc :hp max-hp)
+        (nil? (:max-hp object)) (assoc :max-hp max-hp)))
+    object))
+
+(defn cells [[x y] object]
+  (let [[width height] (if (building? object) (get-in catalog [(:kind object) :size]) [1 1])]
+    (for [dy (range height) dx (range width)] [(+ x dx) (+ y dy)])))
+
+(defn cell-coordinate? [position]
+  (and (vector? position) (= 2 (count position)) (every? integer? position)))
+
+(defn target-at [objects position]
+  (when (and (cell-coordinate? position) (config/in-bounds? position))
+    (let [[target other] (for [[anchor object] objects
+                               :when (and (building? object) (some #{position} (cells anchor object)))]
+                           {:anchor anchor :building object})]
+      (when-not other target))))
+
+(defn- distance-to-cells [{:keys [x y]} footprint]
+  (reduce min (map (fn [[cx cy]] (+ (abs (- cx x)) (abs (- cy y)))) footprint)))
+
+(defn distance-to-building [player {:keys [anchor building]}]
+  (distance-to-cells player (cells anchor building)))
+
+(defn adjacent-to-building? [player target]
+  (= 1 (distance-to-building player target)))
+
+(defn occupied-cells [objects]
+  (into #{} (mapcat (fn [[position object]] (cells position object)) objects)))
+
+(defn occupied? [objects position]
+  (or (contains? objects position)
+      (boolean (some (fn [[anchor object]]
+                       (and (building? object) (some #{position} (cells anchor object)))) objects))))
+
+(def protected-cells
+  (into (into layout/settlement-access (concat layout/road-cells landscape/bridge-cells))
+        (filter layout/start-area?) (landscape/cells)))
+
+(defn access-safe? [state objects]
+  (let [blocked (occupied-cells objects)
+        visited (layout/reachable-cells blocked layout/spawn-position)]
+    (and (every? visited (remove (occupied-cells (:objects state)) protected-cells))
+         (every? #(visited [(:x %) (:y %)]) (remove :respawn-at (vals (:players state))))
+         (every? (fn [[position object]]
+                   (or (not (#{:tree :stone} object))
+                       (some visited (layout/neighbors position)))) objects))))
+
+(defn validate [state player-id kind position]
+  (let [player (get-in state [:players player-id])
+        spec (catalog kind)
+        fail (fn [code] {:status :error :code code})]
+    (cond
+      (nil? player) (fail :player-not-found)
+      (:respawn-at player) (fail :player-downed)
+      (nil? spec) (fail :unknown-building)
+      (not (cell-coordinate? position)) (fail :invalid-position)
+      (not (config/in-bounds? position)) (fail :out-of-bounds)
+      :else
+      (let [entry {:type :building :kind kind :owner-id player-id :team (:team player)}
+            footprint (vec (cells position entry))
+            player-positions (into #{} (map (juxt :x :y)) (remove :respawn-at (vals (:players state))))
+            bandit-positions (into #{} (map (juxt :x :y)) (filter #(pos? (:hp % 0)) (vals (:bandits state))))
+            items (:items (inventory/player-inventory player))]
+        (cond
+          (not-every? config/in-bounds? footprint) (fail :out-of-bounds)
+          (some #(occupied? (:objects state) %) footprint) (fail :object-blocked)
+          (some player-positions footprint) (fail :player-blocked)
+          (some bandit-positions footprint) (fail :object-blocked)
+          (some protected-cells footprint) (fail :protected-area)
+          (> (distance-to-cells player footprint) 2)
+          (fail :too-far)
+          (some (fn [[item amount]] (< (get items item 0) amount)) (:cost spec)) (fail :insufficient-items)
+          (not (access-safe? state (assoc (:objects state) position entry))) (fail :blocks-access)
+          :else {:status :ok :entry entry :cells footprint :cost (:cost spec)})))))
