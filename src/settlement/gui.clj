@@ -38,7 +38,7 @@
                                         (visible-entities players roster) (animation-time)))
    (.putClientProperty panel ::state (cond-> {:players players :objects objects}
                                      roster (assoc :bandits roster)))
-   (when-not (identical? objects (.getClientProperty panel ::minimap-objects))
+   (when-not (= objects (.getClientProperty panel ::minimap-objects))
      (.putClientProperty panel ::minimap-objects objects)
      (.putClientProperty panel ::minimap-marks (minimap/structures objects)))
    (.repaint panel)))
@@ -140,9 +140,10 @@
         current (when view @view)
         id (:match-id state 0)
         finished? (= :finished (get-in state [:match :phase]))]
-    (when (or (nil? current)
-              (> id (:id current))
-              (and (= id (:id current)) (or finished? (not (:finished? current)))))
+    (when (and (map? (:players state)) (map? (:objects state))
+               (or (nil? current)
+                   (> id (:id current))
+                   (and (= id (:id current)) (or finished? (not (:finished? current))))))
       (when (and current (> id (:id current)))
         (when-let [clear! (:clear-movement! resource-ui)] (clear!))
         (.putClientProperty panel ::confirmed-action nil)

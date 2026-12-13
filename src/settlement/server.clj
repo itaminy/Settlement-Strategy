@@ -76,7 +76,10 @@
                   :restart-match (let [result (world/restart-match! owner match-id)]
                                    (cond-> result
                                      (= :ok (:status result)) (assoc :world (world/get-world))))
-                  :move (world/move-player-result owner direction)
+                  :move (let [result (world/move-player-result owner direction)]
+                          (cond-> result
+                            (and (= :ok (:status result)) (true? (:include-world message)))
+                            (assoc :world (world/get-world))))
                   :build-check (world/check-build owner building-type position)
                   :build (assoc (world/build! owner building-type position) :world (world/get-world))
                   :attack-building (assoc (world/attack-building! owner position building-id attack-seq)
@@ -144,12 +147,9 @@
         (let [type (:type parsed)
               request (cond-> (assoc parsed :player-id owner)
                         (match-commands type) (assoc :match-id match-id)
-                        (= :state type) (assoc :include-building-sequences true))
-              reply (if (= :move type)
-                      (dosync
-                        (let [result (process-message connection request)]
-                          (cond-> result (= :ok (:status result)) (assoc :world (world/get-world)))))
-                      (dispatch-request connection :text event-stream request))]
+                        (= :state type) (assoc :include-building-sequences true)
+                        (= :move type) (assoc :include-world true))
+              reply (dispatch-request connection :text event-stream request)]
           [request reply]))
       [parsed (auth/failure :not-authenticated)])))
 

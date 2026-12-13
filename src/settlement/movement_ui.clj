@@ -13,13 +13,14 @@
                       (swap! state assoc :pending? true)
                       (stop-gather!)
                       (when-not
-                        (client/async! connection :move {:type :move :player-id player-id :direction direction}
+                        (client/async! connection :move {:type :move :player-id player-id :direction direction
+                                                        :include-world true}
                           (fn [{:keys [status world code]}]
                             (swap! state assoc :pending? false
                                    :ready (if (= :stale-request code) (now)
                                               (+ (now) config/move-animation-ms)))
                             (when (= :connection-failed code) (swap! state assoc :held []))
-                            (when (= :ok status) (apply-world! world)))
+                            (when (and (= :ok status) world) (apply-world! world)))
                           #(= press (peek (:held @state))) (constantly true) false)
                         (swap! state assoc :pending? false :ready (+ (now) config/move-animation-ms)))))))
         press! (fn [key direction]
