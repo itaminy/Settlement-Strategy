@@ -64,7 +64,12 @@
             (let [state (:world (request b in-b {:type :state}))]
               (is (= "Анна" (get-in state [:players 1 :name])))
               (is (= [24 25] ((juxt :x :y) (get-in state [:players 1]))))
-              (is (= state (world/get-world))))))))))
+              (is (= state (world/get-world))))
+            (let [moved (request a in-a {:type :move :direction :right :include-world true})
+                  state (:world moved)]
+              (is (= :ok (:status moved)))
+              (is (= [25 25] ((juxt :x :y) (get-in state [:players 1]))))
+              (is (= state (:world (request b in-b {:type :state})))))))))))
 
 (deftest invalid-edn-does-not-poison-the-session
   (with-server

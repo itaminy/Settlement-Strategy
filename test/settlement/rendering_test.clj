@@ -612,6 +612,7 @@
         ((:receive (peek @requests)) {:status :error :code :stale-request})
         (tick!)
         (is (= :up (get-in (peek @requests) [:message :direction])))
+        (is (true? (get-in (peek @requests) [:message :include-world])))
         (is ((:send? (peek @requests))))
         (release! :w)
         (release! :d)
@@ -634,7 +635,9 @@
         (tick!)
         (is (= 4 (count @requests)))
         (clear!)
-        (is (false? ((:send? (peek @requests)))))))))
+        (is (false? ((:send? (peek @requests)))))
+        ((:receive (peek @requests)) {:status :ok})
+        (is (= [:confirmed] @worlds))))))
 
 (deftest scene-uses-server-team-position-and-player-name-test
   (let [camera {:x 0 :y 0 :width 250 :height 250}
