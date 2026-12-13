@@ -1,4 +1,4 @@
-﻿"""Shared canyon plan, independent of generated images."""
+"""Shared canyon plan, independent of generated images."""
 from pathlib import Path
 import math
 
@@ -56,4 +56,3 @@ def geometry():
 
 if __name__=="__main__":
     Path("resources/desert_canyon.edn").write_text(edn(geometry())+"\n",encoding="utf-8")
-

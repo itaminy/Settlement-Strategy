@@ -354,6 +354,3 @@ def showcase(art):
 
 if __name__=="__main__":
     main()
-
-
-

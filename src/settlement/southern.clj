@@ -1,5 +1,10 @@
 (ns settlement.southern
-  (:require [settlement.landscape :as landscape]))
+  (:require [settlement.config :as config]
+            [settlement.desert-canyon :as canyon]
+            [settlement.landscape :as landscape]
+            [settlement.massive-mountain :as mountain]))
+
+(def enabled? (= "7.1" config/world-version))
 
 (def ^:private ridges
   [[[0 67] [9 60] [17 60] [27 65] [39 71]]
@@ -25,9 +30,13 @@
 
 (defn- ramp [n] (max 0.0 (min 1.0 n)))
 
-(defn- river-clearance? [[x y :as cell]]
-  (or (landscape/water? cell)
+(defn- legacy-cell? [[x y :as cell]]
+  (or (mountain/blocks cell) (mountain/platforms cell) (mountain/route-cells cell)
+      (canyon/blocks cell) (canyon/routes cell) (canyon/platforms cell)
+      (canyon/props cell) (canyon/oasis-margin? cell)
+      (landscape/wet-cells cell) (landscape/bridge-cells cell)
       (<= (abs (- x (landscape/river-center y))) 4)))
+
 (defn field [objects roads]
   (into {}
         (for [[x y :as cell] (landscape/cells) :when (>= y 51)
@@ -38,7 +47,7 @@
                     height (if west?
                              (* edge (+ 12 (* 83 (ramp (- 1 (/ nearest 10.5)))) (* 19 grain)))
                              (* edge (+ 12 (* 75 (ramp (/ (- nearest 1.4) 6.3))) (* 17 grain))))
-                    protected? (or (roads cell) (river-clearance? cell)
+                    protected? (or (roads cell) (legacy-cell? cell)
                                    (and (objects cell) (not (#{:tree :stone} (objects cell)))))
                     wall? (and (nil? (objects cell))
                                (if west?

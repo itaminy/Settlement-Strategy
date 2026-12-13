@@ -96,9 +96,8 @@
 
 (defn- spawn-cell [{:keys [objects] :as state} [sx sy :as origin]]
   (->> (layout/reachable-cells (buildings/occupied-cells objects) origin)
-       (filter #(free-cell? state %))
        (sort-by (fn [[x y]] [(+ (abs (- x sx)) (abs (- y sy))) y x]))
-       first))
+       (some #(when (free-cell? state %) %))))
 
 (defn add-player
   ([player-id name] (add-player player-id name nil))

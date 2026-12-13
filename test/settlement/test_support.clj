@@ -23,8 +23,8 @@
   ([message] (process-message nil message))
   ([connection message]
    (if (= :gather (:type message))
-     (complete! #(server/process-message connection %) (:player-id message))
-     (server/process-message connection message))))
+     (complete! #(#'server/process-message connection %) (:player-id message))
+     (#'server/process-message connection message))))
 
 (defn request [connection message]
   (if (= :gather (:type message))

@@ -93,6 +93,19 @@
                             (neighbors cell))]
           (recur (into (pop queue) nexts) (into parents (map #(vector % cell) nexts))))))))
 
+(defn- local-detour? [open neighbors [x y :as cell]]
+  (let [adjacent (filter open (neighbors cell))
+        nearby? (fn [[cx cy :as p]]
+                  (and (open p) (not= p cell)
+                       (<= (abs (- cx x)) 1) (<= (abs (- cy y)) 1)))]
+    (when-let [start (first adjacent)]
+      (loop [seen #{start} frontier #{start}]
+        (if (every? seen adjacent)
+          true
+          (when (seq frontier)
+            (let [next (into #{} (comp (mapcat neighbors) (filter nearby?) (remove seen)) frontier)]
+              (recur (into seen next) next))))))))
+
 (defn- move-resources [objects cleared solids roads protected open-from neighbors]
   (let [resources (sort-by (juxt #(distance [76 25] (first %)) first)
                            (filter (comp #{:tree :stone} val) (select-keys objects cleared)))
@@ -104,25 +117,25 @@
                   p)
         origin [23 25]
         red-start landscape/red-spawn
-        starter? #(<= (distance red-start %) 7)]
+        starter? #(<= (distance red-start %) 7)
+        initial (into (apply dissoc objects cleared) (zipmap solids (repeat :terrain-blocked)))]
     (reduce
-     (fn [{:keys [objects moved] :as result} [from kind]]
-       (let [previous-open (open-from objects origin)
-             target (some (fn [p]
-                            (when (and (not (objects p)) (= (starter? from) (starter? p)))
+     (fn [{:keys [objects moved open]} [from kind]]
+       (let [target (some (fn [p]
+                            (when (and (open p) (= (starter? from) (starter? p)))
                               (let [proposed (assoc objects p kind)
-                                    open (open-from proposed origin)]
-                                (when (and (= (disj previous-open p) open)
-                                           (some open (neighbors p))
+                                    remaining (disj open p)]
+                                (when (and (some remaining (neighbors p))
                                            (every? (fn [[q k]] (or (not (#{:tree :stone} k))
-                                                                   (some open (neighbors q)))) proposed))
+                                                                   (some remaining (neighbors q)))) proposed)
+                                           (or (local-detour? open neighbors p)
+                                               (= remaining (open-from proposed origin))))
                                   p))))
                           (sort-by (juxt #(distance from %) identity) outside))]
          (when-not target (throw (ex-info "No accessible relocation" {:resource from :type kind})))
-         (assoc result :objects (assoc objects target kind)
-                       :moved (assoc moved from target))))
-     {:objects (into (apply dissoc objects cleared) (zipmap solids (repeat :terrain-blocked)))
-      :moved {}} resources)))
+         {:objects (assoc objects target kind) :moved (assoc moved from target)
+          :open (disj open target)}))
+     {:objects initial :moved {} :open (open-from initial origin)} resources)))
 
 (defn plan [objects roads protected open-from neighbors seed]
   (when (and config/settlement-design? (= 592321 seed))

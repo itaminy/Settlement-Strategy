@@ -1,5 +1,8 @@
 (ns settlement.landscape
-  (:require [settlement.config :as config]))
+  (:require [settlement.config :as config]
+            [settlement.visual-v5 :as v5]
+            [settlement.visual-v6 :as v6]
+            [settlement.massive-mountain :as mountain]))
 
 (defn cells []
   (for [y (range config/world-height) x (range config/world-width)] [x y]))
@@ -114,7 +117,8 @@
                  (or (< (abs (- x (river-center y))) (river-width y))
                      (tributary-cells [(Math/round (double (* 2 x))) (Math/round (double (* 2 y)))])
                      (and (lake? x y)
-                          (not (< (+ (Math/pow (- x 92) 2) (* 1.8 (Math/pow (- y 55) 2))) 1.9)))
+                          (not (and v5/enabled?
+                                    (< (+ (Math/pow (- x 92) 2) (* 1.8 (Math/pow (- y 55) 2))) 1.9))))
                      (marsh? x y)))
           indices (vec (cells))
           center-water (into #{} (filter (fn [[x y]] (wet? (+ x 0.5) (+ y 0.5)))) indices)
@@ -129,7 +133,8 @@
                                     west (first (remove #(wet [% y]) (iterate dec x)))
                                     east (first (remove #(wet [% y]) (iterate inc x)))]]
                           [[x y] {:west west :east east}]))
-          bridges (into bridges
+          bridges (if v5/enabled?
+                    (into bridges
                           (keep (fn [[x y]]
                                   (when (wet [x y])
                                     (let [west (first (remove #(wet [% y]) (iterate dec x)))
@@ -137,6 +142,7 @@
                                       (when (<= 2 (- east west) 5)
                                         [[x y] {:west west :east east :marsh? true}])))))
                           [[65 54] [71 59]])
+                    bridges)
           bridge-cells (into #{} (mapcat (fn [[[_ y] {:keys [west east]}]]
                                           (map #(vector % y) (range west (inc east))))) bridges)
           water-blocks (into {} (map #(vector % :water)) (remove bridge-cells wet))]
@@ -182,3 +188,60 @@
 
 (defn shore-ground [p]
   (case (biome p) :mountains "rocky_ground" :desert "sand" "grass"))
+
+
+;; These landmarks occupy their ground footprints. Upper facades and peaks
+;; may overhang them, just as the canopies of resource trees do.
+(def ^:private legacy-landmarks
+  {[12 60] [:massif 4 2] [16 61] [:escarpment 3 2] [13 62] [:escarpment 4 2]
+   [17 63] [:massif 4 2] [20 67] [:massif 3 2] [16 73] [:escarpment 3 2]
+   [29 63] [:escarpment 2 2] [28 73] [:cave 2 1] [23 74] [:crystals 1 1]
+   [10 70] [:iron-ore 1 1] [34 68] [:gold-ore 1 1]
+   [13 85] [:snow-ridge 4 2] [17 86] [:snow-ridge 3 2] [20 88] [:snow-ridge 4 2]
+   [32 84] [:snow-ridge 3 2] [28 91] [:escarpment 2 2]
+   [83 75] [:sand-ridge 3 2] [91 82] [:sand-ridge 3 2] [73 88] [:sand-boulders 2 1]
+   [84 94] [:sand-boulders 2 1] [86 66] [:palm 1 1] [92 71] [:palm 1 1]
+   [79 81] [:cactus 1 1] [89 76] [:flowering-cactus 1 1] [94 93] [:cactus 1 1]
+   [18 30] [:sawmill 2 2] [29 31] [:watchtower 2 1] [28 61] [:mine 2 1]
+   [68 29] [:sawmill 2 2] [72 31] [:watchtower 2 1]
+   [79 31] [:well 1 1] [19 27] [:well 1 1] [80 20] [:tent 2 1]
+   [43 77] [:tent 2 1] [65 85] [:tent 2 1]
+   [35 29] [:gate 1 1] [22 28] [:blue-flag 1 1] [77 28] [:red-flag 1 1]
+   [31 26] [:barrel 1 1] [36 27] [:crate 1 1] [72 28] [:chest 1 1]
+   [20 32] [:log-bundle 1 1] [28 60] [:stone-pile 1 1] [78 30] [:campfire 1 1]
+   [17 17] [:raider-tent 1 1] [19 17] [:ember-pit 1 1]
+   [82 17] [:raider-tent 1 1] [80 17] [:ember-pit 1 1]
+   [17 33] [:raider-tent 1 1] [19 33] [:ember-pit 1 1]
+   [82 33] [:raider-tent 1 1] [80 33] [:ember-pit 1 1]
+   [82 84] [:ruined-wall 2 1] [92 78] [:palm 1 1] [76 86] [:palm 1 1]
+   [35 65] [:cairn 1 1]})
+
+(def ^:private landmarks-v5
+  (cond-> legacy-landmarks
+    v5/enabled?
+    (merge {[5 61] [:escarpment 4 2] [7 64] [:massif 5 2]
+            [6 67] [:escarpment 4 2] [11 66] [:massif 4 2]
+            [22 65] [:escarpment 3 2] [11 79] [:snow-ridge 4 2]
+            [8 83] [:snow-ridge 4 2] [13 88] [:escarpment 4 2]
+            [24 87] [:snow-ridge 4 2] [18 93] [:snow-ridge 5 2]
+            [82 72] [:sand-ridge 4 2] [80 76] [:sand-ridge 3 2]
+            [85 77] [:sand-ridge 4 2] [86 86] [:sand-ridge 4 2]
+            [89 89] [:sand-ridge 5 2]})))
+
+(def landmarks
+  (if v6/enabled?
+    (cond-> (into v6/ridges (remove (comp #{:massif :escarpment :snow-ridge :sand-ridge} first val)) landmarks-v5)
+      mountain/enabled? (->> (remove (fn [[[x y] _]] (and (< x 35) (<= 55 y 93)))) (into {})))
+    landmarks-v5))
+
+(defn footprint [[x y] [_ width height]]
+  (for [dy (range height) dx (range width)] [(+ x dx) (+ y dy)]))
+
+(defn place-landmarks [reserved]
+  (reduce (fn [objects [anchor [kind :as spec]]]
+            (let [positions (footprint anchor spec)]
+              (if (every? #(and (config/in-bounds? %) (not (reserved %))
+                                (not (wet-cells %)) (not (objects %))) positions)
+                (assoc (into objects (map #(vector % :scenery-footprint)) positions) anchor kind)
+                objects)))
+          {} (sort-by key landmarks)))

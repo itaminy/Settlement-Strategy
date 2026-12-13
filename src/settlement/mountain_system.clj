@@ -4,8 +4,9 @@
             [clojure.set :as set]
             [settlement.config :as config]))
 
+(def enabled? (contains? #{"7.1.1" "7.1.2" "7.1.3" "7.1.4"} config/world-version))
 (def baked-seed 592321)
-(defn regional? [seed] (= baked-seed seed))
+(defn regional? [seed] (and enabled? (= baked-seed seed)))
 
 (def library
   (delay (into {} (mapcat #(edn/read-string (slurp (io/resource

@@ -54,8 +54,9 @@
                        (and (building? object) (some #{position} (cells anchor object)))) objects))))
 
 (def protected-cells
-  (into (into layout/settlement-access (concat layout/road-cells landscape/bridge-cells))
-        (filter layout/start-area?) (landscape/cells)))
+  (into (layout/protected-construction-cells layout/initial-objects layout/road-cells
+                                             layout/mountain-region layout/canyon-region)
+        (concat layout/settlement-access landscape/bridge-cells)))
 
 (defn access-safe? [state objects]
   (let [blocked (occupied-cells objects)

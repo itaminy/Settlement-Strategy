@@ -273,4 +273,3 @@ if __name__=="__main__":
     ROOT.mkdir(parents=True,exist_ok=True)
     scenes={scene.name:bake(scene) for scene in (mountain(),canyon())}
     Path("resources/relief_demos.edn").write_text(edn(scenes)+"\n",encoding="utf-8")
-

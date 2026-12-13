@@ -191,6 +191,3 @@ def log_bundle(c):
     for x,y in [(16,13),(21,11)]:
         c.line([(x,y),(x+3,y+2),(x+5,y+6),(x+4,y+9)],WOOD[0],2)
         c.line([(x,y),(x+3,y+2),(x+5,y+6)],WOOD[5])
-
-
-

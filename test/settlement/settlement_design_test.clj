@@ -12,7 +12,9 @@
         previous (:objects base)
         roads (:roads base)]
     (with-redefs [config/settlement-design? true]
-      (let [plan #(design/plan previous roads buildings/protected-cells
+      (let [reserved (layout/protected-construction-cells
+                      previous roads (:mountain-region base) (:canyon-region base))
+            plan #(design/plan previous roads reserved
                                layout/reachable-cells layout/neighbors %)
             {:keys [objects placements surfaces moved clearing]} (plan 592321)
             open (layout/reachable-cells objects layout/spawn-position)
