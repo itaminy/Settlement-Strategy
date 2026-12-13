@@ -77,6 +77,7 @@
     position))
 
 (defn scenario []
+  (world/initialize-bandits!)
   (with-open [listener (ServerSocket. 0 16 (InetAddress/getLoopbackAddress))]
     (let [acceptor (future (server/serve! listener))
           port (.getLocalPort listener)
